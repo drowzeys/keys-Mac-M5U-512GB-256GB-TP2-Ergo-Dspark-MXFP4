@@ -1,0 +1,84 @@
+#!/bin/bash
+# Amazon Ergo (MXFP4) on a 512 GB + 256 GB M5 Ultra pair: one run of the two-rank driver.
+#
+#   ergo/run_pair.sh TAG [NAME=VALUE ...]
+#
+# Run on the 512 GB Mac from the repository root, after `zig build tf-ergo-tp -Doptimize=ReleaseFast` and with
+# ergo/pair.conf filled in (see ergo/pair.conf.example). NAME=VALUE pairs go to both ranks' environment:
+#
+#   ERGO_BENCH_PACK=1 ERGO_MAX=256 ERGO_DSPARK=DIR     plain and drafted decode on three prompts
+#   ERGO_CTX_SWEEP=1 ERGO_CONTEXT=256000 ERGO_DSPARK=DIR   first token, prompt speed and decode at 8K ... 250K
+#   ERGO_MAX=200                                       the prompt named by PROMPT (default code_chat.ids), then 200 tokens
+#   ERGO_LAYERS=4 ERGO_DUMP=FILE                       a 4-layer slice (kernel checks; it cannot generate)
+#
+# PROMPT names a file in ergo/prompts (token ids). Logs: run/TAG-r0.log, run/TAG-r1.log, run/TAG-mg0.log.
+# The 256 GB Mac holds no weights on disk: it reads its share from this Mac over the Thunderbolt links.
+# Nothing here uses sudo. Each rank runs under ergo/memguard.py.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(dirname "$HERE")"
+CONF="${ERGO_PAIR_CONF:-$HERE/pair.conf}"
+[ -f "$CONF" ] || { echo "missing $CONF (copy ergo/pair.conf.example)"; exit 2; }
+# shellcheck disable=SC1090
+source "$CONF"
+[ $# -ge 1 ] || { sed -n 2,16p "$0"; exit 2; }
+TAG="$1"; shift
+EXTRA="$*"
+BIN="$ROOT/zig-out/bin/tf-ergo-tp"
+[ -x "$BIN" ] || { echo "build first: zig build tf-ergo-tp -Doptimize=ReleaseFast"; exit 2; }
+RUN="$ROOT/run"; mkdir -p "$RUN"
+PROMPT="${PROMPT:-code_chat.ids}"
+PORT="${TP_PORT:-$(( 7900 + RANDOM % 2000 ))}"
+SHARD_PORT="${SHARD_PORT:-7496}"
+SSH="ssh -n -o BatchMode=yes"
+
+# 1. the pair's settings (a new port each run) and the list rank 1 reads its weights through
+SPEC="$(python3 - "$RUN" "$PORT" "$SHARD_PORT" "$LIB" "${LINKS[@]}" <<'PY'
+import json, sys
+run, port, sport, lib, links = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], [l.split() for l in sys.argv[5:]]
+assert links and all(len(l) == 6 for l in links), "each LINKS line needs six fields"
+def side(rank, dev, via_if, via_ip):
+    return {"rank": rank, "library": lib, "links": [{"peer": 1 - rank, "devices": [l[dev] for l in links],
+            "vias": [f"{l[via_if]}/{l[via_ip]}" for l in links], "port": port, "name": "ergo"}]}
+json.dump(side(0, 0, 1, 5), open(f"{run}/tp0.json", "w"))
+json.dump(side(1, 3, 4, 2), open(f"{run}/tp1.json", "w"))
+print(",".join(f"{l[5]}@{l[2]}:{sport}" for l in links), " ".join(l[2] for l in links), sep="\n")
+PY
+)"
+REMOTE_SPEC="$(echo "$SPEC" | sed -n 1p)"
+A_IPS="$(echo "$SPEC" | sed -n 2p)"
+
+# 2. the weight server for rank 1 (reads the shards without filling the file cache)
+if ! pgrep -f "ergo_shard_srv .* $SHARD_PORT " >/dev/null; then
+  [ -x "$RUN/ergo_shard_srv" ] || cc -O2 -o "$RUN/ergo_shard_srv" "$HERE/shard_srv.c" -lpthread
+  # shellcheck disable=SC2086
+  nohup "$RUN/ergo_shard_srv" "$MODEL" "$SHARD_PORT" $A_IPS > "$RUN/shard_srv.log" 2>&1 &
+  sleep 1
+fi
+
+# 3. rank 1's folder: the binary (never written over in place), its settings, the small model files, the prompts
+$SSH "$PEER" "mkdir -p $PEER_DIR/meta"
+scp -q -o BatchMode=yes "$BIN" "$PEER:$PEER_DIR/tf-ergo-tp.new" < /dev/null
+$SSH "$PEER" "mv -f $PEER_DIR/tf-ergo-tp.new $PEER_DIR/tf-ergo-tp"
+scp -q -o BatchMode=yes "$RUN/tp1.json" "$HERE/memguard.py" "$PEER:$PEER_DIR/" < /dev/null
+scp -q -o BatchMode=yes "$MODEL/config.json" "$MODEL/generation_config.json" "$MODEL/model.safetensors.index.json" \
+  "$MODEL/tokenizer.json" "$HERE"/prompts/*.ids "$PEER:$PEER_DIR/meta/" < /dev/null
+
+EXTRA="ERGO_TP_EXPERTS=${EXPERTS:-176} $EXTRA"
+# 4. rank 1 over ssh, rank 0 here, each under its memory guard
+$SSH "$PEER" "script -q /dev/null bash -c 'env ERGO_REMOTE_SHARDS=$REMOTE_SPEC ERGO_TP_SETTINGS=$PEER_DIR/tp1.json ERGO_TP_RANK=1 $EXTRA $PEER_DIR/tf-ergo-tp $PEER_DIR/meta $PEER_DIR/meta/$PROMPT & Q=\$!; python3 $PEER_DIR/memguard.py --pid \$Q --min-gb ${GUARD_B:-42} >$PEER_DIR/memguard.log 2>&1 & G=\$!; wait \$Q; RC=\$?; kill \$G 2>/dev/null; exit \$RC' < /dev/null" \
+  > "$RUN/${TAG}-r1.log" 2>&1 &
+P1=$!
+sleep 1
+set +e
+script -q /dev/null bash -c "env ERGO_TP_SETTINGS=$RUN/tp0.json ERGO_TP_RANK=0 $EXTRA $BIN \"$MODEL\" \"$HERE/prompts/$PROMPT\" & Q=\$!; python3 $HERE/memguard.py --pid \$Q --min-gb ${GUARD_A:-45} >\"$RUN/${TAG}-mg0.log\" 2>&1 & G=\$!; wait \$Q; RC=\$?; kill \$G 2>/dev/null; exit \$RC" < /dev/null > "$RUN/${TAG}-r0.log" 2>&1
+RC0=$?
+if [ $RC0 -ne 0 ]; then $SSH "$PEER" "pkill -f $PEER_DIR/tf-ergo-tp" 2>/dev/null; fi   # a rank alone would wait for ever
+wait $P1
+RC1=$?
+set -e
+echo "== $TAG: rank 0 exit $RC0, rank 1 exit $RC1"
+grep -a "BENCH\|SWEEP\|prefill:\|decode:\|dspark stats\|^text:\|loaded in\|kept wired\|memguard\|rror\|Killed" "$RUN/${TAG}-r0.log" "$RUN/${TAG}-mg0.log" | cut -c1-400 || true
+grep -a "loaded in\|kept wired\|rror\|Killed" "$RUN/${TAG}-r1.log" | cut -c1-300 || true
+$SSH "$PEER" "grep -a killing $PEER_DIR/memguard.log" 2>/dev/null | sed "s/^/second Mac: /" || true
+exit $((RC0 | RC1))
