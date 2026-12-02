@@ -13,19 +13,31 @@ const EmbedArgs = extern struct { rows: u32, width: u32 };
 const NormArgs = extern struct { rows: u32, width: u32, eps: f32, pad0: f32 = 0 };
 const MvArgs = extern struct { rows: u32, n: u32, k: u32, ldy: u32 };
 const QkRopeArgs = extern struct { rows: u32, q_heads: u32, kv_heads: u32, head_dim: u32, start: u32, ring: u32, use_rope: u32, qkv_stride: u32, eps: f32, qk_scale: f32, pad0: f32 = 0, pad1: f32 = 0 };
-const AttnArgs = extern struct { rows: u32, q_heads: u32, kv_heads: u32, head_dim: u32, start: u32, ring: u32, swa_window: u32, splits: u32, scale: f32, non_causal: u32 = 0, pad1: u32 = 0, pad2: u32 = 0 };
-const RouteArgs = extern struct { rows: u32, experts: u32, topk: u32, scale: f32 };
+const AttnArgs = extern struct { rows: u32, q_heads: u32, kv_heads: u32, head_dim: u32, start: u32, ring: u32, swa_window: u32, splits: u32, scale: f32, non_causal: u32 = 0, tree_b: u32 = 0, tree_bstart: u32 = 0 };
+const KvCopyArgs = extern struct { start: u32, dst_off: u32, src_off: u32, count: u32, ring: u32, stride: u32 };
+const RouteArgs = extern struct { rows: u32, experts: u32, topk: u32, min_k: u32, scale: f32, tau: f32, cum_p: f32, max_k: u32 };
+pub const RoutePrune = struct { min_k: u32 = 8, max_k: u32 = 8, tau: f32 = 0.0, cum_p: f32 = 1.0 };
 const PlanArgs = extern struct { pairs: u32, experts: u32, first: u32, last: u32 };
 const XpArgs = extern struct { K: u32, N: u32, topk: u32, first: u32 };
 const ExpNormArgs = extern struct { width: u32, topk: u32, first: u32, has_shared: u32, eps: f32, pad0: f32 = 0, pad1: f32 = 0, pad2: f32 = 0 };
 const CombineArgs = extern struct { rows: u32, width: u32, topk: u32, has_shared: u32 };
 const GateArgs = extern struct { rows: u32, width: u32, x: u32, has_next: u32, eps: f32, pad0: f32 = 0, pad1: f32 = 0, pad2: f32 = 0 };
+const Q8PackArgs = extern struct { rows: u32, width: u32, row_bytes: u32, pad: u32 = 0 };
+
+pub const BatchMeta = struct {
+    slots: []const u32,
+    pos: []const u32,
+};
 
 pub const Out = struct {
     head: bool = true,
     all_logits: bool = false,
     capture_taps: bool = false,
     tap_shift: u32 = 0,
+    tree_b: u32 = 0,
+    tree_bstart: u32 = 0,
+    batch: ?BatchMeta = null,
+    prune: RoutePrune = .{},
 };
 
 pub fn dispatchBf16Proj(m: *const Model, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, w: mtl.Buffer, y: mtl.Buffer, y_off: usize, rows: usize, n: usize, k: usize, mode: enum { bf16, relu2, f32 }) void {
@@ -77,12 +89,41 @@ pub fn dispatchBf16Proj(m: *const Model, e: mtl.ComputeEncoder, x: mtl.Buffer, x
     }
 }
 
-fn fillCosSin(m: *const Model, s: *st.Scratch, start: usize, n: usize) void {
+
+fn dispatchProjMaybeQ8(m: *const Model, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, w: mtl.Buffer, s_off: usize, y: mtl.Buffer, y_off: usize, rows: usize, n: usize, k: usize, mode: enum { bf16, relu2, f32 }) void {
+    if (s_off > 0) {
+        const qa = extern struct { rows: u32, n: u32, k: u32, pad: u32 }{ .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k), .pad = 0 };
+        if (rows > 16) {
+            const pk: K = switch (mode) { .bf16 => .q8_mma_bf16, .relu2 => .q8_mma_relu2, .f32 => .q8_mma_f32 };
+            e.setPipeline(m.pipe(pk));
+            e.setBuffer(x, x_off, 0);
+            e.setBuffer(w, 0, 1);
+            e.setBuffer(w, s_off, 2);
+            e.setBuffer(y, y_off, 3);
+            e.setValue(qa, 4);
+            e.dispatchGroups(mtl.Size.of((n + 63) / 64, (rows + 31) / 32, 1), mtl.Size.of(128, 1, 1));
+        } else {
+            const pk: K = switch (mode) { .bf16 => .q8_mv_bf16, .relu2 => .q8_mv_relu2, .f32 => .q8_mv_f32 };
+            e.setPipeline(m.pipe(pk));
+            e.setBuffer(x, x_off, 0);
+            e.setBuffer(w, 0, 1);
+            e.setBuffer(w, s_off, 2);
+            e.setBuffer(y, y_off, 3);
+            e.setValue(qa, 4);
+            e.dispatchGroups(mtl.Size.of((n + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+        }
+    } else {
+        dispatchBf16Proj(m, e, x, x_off, w, y, y_off, rows, n, k, switch (mode) { .bf16 => .bf16, .relu2 => .relu2, .f32 => .f32 });
+    }
+}
+
+fn fillCosSin(m: *const Model, s: *st.Scratch, start: usize, n: usize, tree_b: u32, tree_bstart: u32, batch: ?BatchMeta) void {
     const half: usize = m.config.head_dim / 2;
     const cos_p = s.cos_tab.slice(f32, n * half);
     const sin_p = s.sin_tab.slice(f32, n * half);
     for (0..n) |r| {
-        const pos: f64 = @floatFromInt(start + r);
+        const log_p: usize = if (batch) |bm| @as(usize, bm.pos[r]) else if (tree_bstart > 0 and r >= tree_bstart) (start + tree_b + 1 + (r - tree_bstart)) else (start + r);
+        const pos: f64 = @floatFromInt(log_p);
         for (0..half) |j| {
             const ang = pos * m.inv_freq[j];
             cos_p[r * half + j] = @floatCast(@cos(ang));
@@ -93,7 +134,7 @@ fn fillCosSin(m: *const Model, s: *st.Scratch, start: usize, n: usize) void {
 
 fn dispatchPairGateNorm(
     m: *const Model,
-    cb: mtl.CommandBuffer,
+    cb: *mtl.CommandBuffer,
     ep: *mtl.ComputeEncoder,
     slot: anytype,
     post_w: mtl.Buffer,
@@ -101,24 +142,25 @@ fn dispatchPairGateNorm(
     resid: mtl.Buffer,
     next_w: mtl.Buffer,
     next_x: mtl.Buffer,
+    row_off: usize,
     n: usize,
     has_next: u32,
-    use_bf16_tp: bool,
+    tp_mode: u8,
     want_spin: bool,
 ) void {
     const c = &m.config;
     const ga = GateArgs{ .rows = @intCast(n), .width = c.hidden, .x = @truncate(slot.x), .has_next = has_next, .eps = c.eps };
     if (want_spin) {
-        ep.setPipeline(m.pipe(if (use_bf16_tp) .pair_gate_norm_spin_bf16 else .pair_gate_norm_spin));
+        ep.setPipeline(m.pipe(if (tp_mode == 1) .pair_gate_norm_spin_bf16 else .pair_gate_norm_spin));
         ep.setBuffer(slot.wbuf, slot.sync_off, 0);
         ep.setBuffer(slot.wbuf, slot.flag_off, 1);
         ep.setBuffer(slot.wbuf, slot.send_off, 2);
         ep.setBuffer(slot.wbuf, slot.recv_off, 3);
         ep.setBuffer(post_w, 0, 4);
         ep.setBuffer(gates, 0, 5);
-        ep.setBuffer(resid, 0, 6);
+        ep.setBuffer(resid, row_off * @as(usize, c.hidden) * 4, 6);
         ep.setBuffer(next_w, 0, 7);
-        ep.setBuffer(next_x, 0, 8);
+        ep.setBuffer(next_x, row_off * @as(usize, c.hidden) * 2, 8);
         ep.setValue(ga, 9);
         ep.dispatchGroups(mtl.Size.of(n, 1, 1), mtl.Size.of(1024, 1, 1));
         ep.barrier();
@@ -127,17 +169,25 @@ fn dispatchPairGateNorm(
         cb.signal(slot.posted, slot.x);
         cb.waitFor(slot.landed, slot.x);
         ep.* = cb.compute(.serial);
-        ep.setPipeline(m.pipe(if (use_bf16_tp) .pair_gate_norm_ev_bf16 else .pair_gate_norm_ev));
+        ep.setPipeline(m.pipe(if (tp_mode == 2) .pair_gate_norm_ev_q8 else if (tp_mode == 1) .pair_gate_norm_ev_bf16 else .pair_gate_norm_ev));
         ep.setBuffer(slot.wbuf, slot.send_off, 0);
         ep.setBuffer(slot.wbuf, slot.recv_off, 1);
         ep.setBuffer(post_w, 0, 2);
         ep.setBuffer(gates, 0, 3);
-        ep.setBuffer(resid, 0, 4);
+        ep.setBuffer(resid, row_off * @as(usize, c.hidden) * 4, 4);
         ep.setBuffer(next_w, 0, 5);
-        ep.setBuffer(next_x, 0, 6);
+        ep.setBuffer(next_x, row_off * @as(usize, c.hidden) * 2, 6);
         ep.setValue(ga, 7);
         ep.dispatchGroups(mtl.Size.of(n, 1, 1), mtl.Size.of(1024, 1, 1));
-        ep.barrier();
+        if (n > 1024) {
+            ep.end();
+            cb.commit();
+            cb.wait();
+            cb.* = m.queue.commandBuffer();
+            ep.* = cb.compute(.serial);
+        } else {
+            ep.barrier();
+        }
     }
 }
 
@@ -170,62 +220,84 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
     const n = ids.len;
     if (n == 0 or n > s.rows) return error.ErgoRowsExceeded;
     const start = cache.len;
-    if (start + n > cache.capacity) return error.ErgoContextFull;
+    var max_batch_pos: usize = start + n;
+    if (out.batch) |bm| {
+        if (bm.slots.len != n or bm.pos.len != n) return error.ErgoRowsExceeded;
+        max_batch_pos = 0;
+        for (0..n) |ri| {
+            if (bm.slots[ri] >= cache.max_slots or bm.pos[ri] >= cache.capacity) return error.ErgoContextFull;
+            if (bm.pos[ri] + 1 > max_batch_pos) max_batch_pos = bm.pos[ri] + 1;
+        }
+        @memcpy(s.row_slot.slice(u32, n), bm.slots);
+        @memcpy(s.row_pos.slice(u32, n), bm.pos);
+    } else if (start + n > cache.capacity) return error.ErgoContextFull;
 
     const h: usize = c.hidden;
     const hd: usize = c.head_dim;
     const ql: usize = tp.localQ();
     const kvl: usize = tp.localKv();
     const qkv_w: usize = (ql + 2 * kvl) * hd;
-    const use_bf16_tp = n > st.window_rows and platform.c.getenv("ERGO_TP_FP32") == null;
-    const elem_bytes: usize = if (use_bf16_tp) 2 else 4;
+    const tp_mode: u8 = if (n <= st.window_rows or platform.c.getenv("ERGO_TP_FP32") != null) 0 else if (platform.c.getenv("ERGO_TP_BF16") != null) 1 else 2;
+    const q8_row_bytes: usize = h + (h >> 5) * 2;
+    const row_rd_bytes: usize = if (tp_mode == 2) q8_row_bytes else if (tp_mode == 1) (h * 2) else (h * 4);
+    const rd_step_pre: usize = if (tp_mode == 2) 2048 else 1024;
 
     @memcpy(s.ids.slice(u32, n), ids);
-    fillCosSin(m, s, start, n);
+    fillCosSin(m, s, start, n, out.tree_b, out.tree_bstart, out.batch);
 
     var cb = m.queue.commandBuffer();
     const want_spin = n <= st.window_rows;
     var e = cb.compute(.serial);
 
-    // 1. Embeddings + Layer 0 Pre-Norm
+    // 1. Embeddings + Layer 0 Pre-Norm (sub-sliced to <= max_emb_rows so RDMA slot only needs BF16 size for chunk > 1024)
     if (tp.on()) {
         const pair = m.pair orelse return error.ErgoTpNeedsPair;
-        const slot = (try pair.gpuBegin(n * h * 4, want_spin)) orelse return error.ErgoTpNeedsGpu;
-        if (tp.has_embed) {
-            e.setPipeline(m.pipe(.embed_f32));
-            e.setBuffer(s.ids, 0, 0);
-            e.setBuffer(m.weights.embed.?, 0, 1);
-            e.setBuffer(slot.wbuf, slot.send_off, 2);
-            e.setValue(EmbedArgs{ .rows = @intCast(n), .width = c.hidden }, 3);
-            e.dispatchThreads(mtl.Size.of(h, n, 1), mtl.Size.of(256, 1, 1));
-            e.barrier();
-        }
-        if (want_spin) {
-            e.setPipeline(m.pipe(.pair_bcast_embed));
-            e.setBuffer(slot.wbuf, slot.sync_off, 0);
-            e.setBuffer(slot.wbuf, slot.flag_off, 1);
-            e.setBuffer(slot.wbuf, slot.send_off, 2);
-            e.setBuffer(slot.wbuf, slot.recv_off, 3);
-            e.setBuffer(s.resid, 0, 4);
-            e.setBuffer(m.weights.layers[0].attn_norm, 0, 5);
-            e.setBuffer(s.x, 0, 6);
-            e.setValue(GateArgs{ .rows = @intCast(n), .width = c.hidden, .x = @truncate(slot.x), .has_next = 1, .eps = c.eps }, 7);
-            e.dispatchGroups(mtl.Size.of(n, 1, 1), mtl.Size.of(1024, 1, 1));
-            e.barrier();
-        } else {
-            e.end();
-            cb.signal(slot.posted, slot.x);
-            cb.waitFor(slot.landed, slot.x);
-            e = cb.compute(.serial);
-            e.setPipeline(m.pipe(.pair_bcast_embed_ev));
-            e.setBuffer(slot.wbuf, slot.send_off, 0);
-            e.setBuffer(slot.wbuf, slot.recv_off, 1);
-            e.setBuffer(s.resid, 0, 2);
-            e.setBuffer(m.weights.layers[0].attn_norm, 0, 3);
-            e.setBuffer(s.x, 0, 4);
-            e.setValue(GateArgs{ .rows = @intCast(n), .width = c.hidden, .x = @truncate(slot.x), .has_next = 1, .eps = c.eps }, 5);
-            e.dispatchGroups(mtl.Size.of(n, 1, 1), mtl.Size.of(1024, 1, 1));
-            e.barrier();
+        const max_emb_rows: usize = 1024;
+        var eoff: usize = 0;
+        while (eoff < n) {
+            const en = @min(n - eoff, max_emb_rows);
+            const slot = (try pair.gpuBegin(en * h * 4, want_spin)) orelse return error.ErgoTpNeedsGpu;
+            if (tp.has_embed) {
+                e.setPipeline(m.pipe(.embed_f32));
+                e.setBuffer(s.ids, eoff * 4, 0);
+                e.setBuffer(m.weights.embed.?, 0, 1);
+                e.setBuffer(slot.wbuf, slot.send_off, 2);
+                e.setValue(EmbedArgs{ .rows = @intCast(en), .width = c.hidden }, 3);
+                e.dispatchThreads(mtl.Size.of(h, en, 1), mtl.Size.of(256, 1, 1));
+                e.barrier();
+            }
+            if (want_spin) {
+                e.setPipeline(m.pipe(.pair_bcast_embed));
+                e.setBuffer(slot.wbuf, slot.sync_off, 0);
+                e.setBuffer(slot.wbuf, slot.flag_off, 1);
+                e.setBuffer(slot.wbuf, slot.send_off, 2);
+                e.setBuffer(slot.wbuf, slot.recv_off, 3);
+                e.setBuffer(s.resid, eoff * h * 4, 4);
+                e.setBuffer(m.weights.layers[0].attn_norm, 0, 5);
+                e.setBuffer(s.x, eoff * h * 2, 6);
+                e.setValue(GateArgs{ .rows = @intCast(en), .width = c.hidden, .x = @truncate(slot.x), .has_next = 1, .eps = c.eps }, 7);
+                e.dispatchGroups(mtl.Size.of(en, 1, 1), mtl.Size.of(1024, 1, 1));
+                e.barrier();
+            } else {
+                e.end();
+                cb.signal(slot.posted, slot.x);
+                cb.waitFor(slot.landed, slot.x);
+                e = cb.compute(.serial);
+                e.setPipeline(m.pipe(.pair_bcast_embed_ev));
+                e.setBuffer(slot.wbuf, slot.send_off, 0);
+                e.setBuffer(slot.wbuf, slot.recv_off, 1);
+                e.setBuffer(s.resid, eoff * h * 4, 2);
+                e.setBuffer(m.weights.layers[0].attn_norm, 0, 3);
+                e.setBuffer(s.x, eoff * h * 2, 4);
+                e.setValue(GateArgs{ .rows = @intCast(en), .width = c.hidden, .x = @truncate(slot.x), .has_next = 1, .eps = c.eps }, 5);
+                e.dispatchGroups(mtl.Size.of(en, 1, 1), mtl.Size.of(1024, 1, 1));
+                e.end();
+                cb.commit();
+                cb.wait();
+                cb = m.queue.commandBuffer();
+                e = cb.compute(.serial);
+            }
+            eoff += en;
         }
     } else {
         e.setPipeline(m.pipe(.embed_f32));
@@ -255,13 +327,13 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
         const lk = &cache.layers[li];
 
         // 2a. wqkv projection
-        dispatchBf16Proj(m, e, s.x, 0, L.wqkv, s.qkv, 0, n, qkv_w, h, .bf16);
+        dispatchProjMaybeQ8(m, e, s.x, 0, L.wqkv, L.wqkv_s_off, s.qkv, 0, n, qkv_w, h, .bf16);
         e.barrier();
 
         prof.mark(m, &cb, &e, 0);
         // 2b. QK-Norm + optional interleaved RoPE + KV Cache write
         const qk_sc: f32 = if (is_global) (if (c.global_attn_scale) |gs| @sqrt(gs) else 1.0) else 1.0;
-        e.setPipeline(m.pipe(.qk_rope_cache));
+        e.setPipeline(m.pipe(if (out.batch != null) .qk_rope_batch else .qk_rope_cache));
         e.setBuffer(s.qkv, 0, 0);
         e.setBuffer(L.q_norm, 0, 1);
         e.setBuffer(L.k_norm, 0, 2);
@@ -282,13 +354,17 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
             .eps = c.eps,
             .qk_scale = qk_sc,
         }, 8);
+        if (out.batch != null) {
+            e.setBuffer(s.row_slot, 0, 9);
+            e.setBuffer(s.row_pos, 0, 10);
+        }
         e.dispatchGroups(mtl.Size.of(ql + 2 * kvl, n, 1), mtl.Size.of(32, 1, 1));
         e.barrier();
 
         prof.mark(m, &cb, &e, 1);
-        // 2c. GQA Attention (SWA-512 ring or Global linear)
+        // 2c. GQA Attention (SWA-512 ring or Global linear, or ragged multi-stream batch!)
         const swa_win: u32 = if (is_global) 0 else c.swa_window;
-        const max_k: usize = if (is_global) (start + n) else @min(start + n, @as(usize, c.swa_window));
+        const max_k: usize = if (is_global) max_batch_pos else @min(max_batch_pos, @as(usize, c.swa_window));
         const splits: usize = if (n <= st.window_rows and max_k >= 2048) @min(st.max_splits, (max_k + 255) / 256) else 1;
         const aa = AttnArgs{
             .rows = @intCast(n),
@@ -300,8 +376,34 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
             .swa_window = swa_win,
             .splits = @intCast(splits),
             .scale = attn_scale,
+            .tree_b = out.tree_b,
+            .tree_bstart = out.tree_bstart,
         };
-        if (n > st.window_rows and is_global and m.new_mm and platform.c.getenv("ERGO_OLD_ATTN") == null) {
+        if (out.batch != null) {
+            e.setPipeline(m.pipe(.gqa_batch));
+            e.setBuffer(s.q, 0, 0);
+            e.setBuffer(lk.k, 0, 1);
+            e.setBuffer(lk.v, 0, 2);
+            e.setBuffer(s.po, 0, 3);
+            e.setBuffer(s.pm, 0, 4);
+            e.setBuffer(s.pl, 0, 5);
+            e.setBuffer(s.attn_o, 0, 6);
+            e.setValue(aa, 7);
+            e.setBuffer(s.row_slot, 0, 8);
+            e.setBuffer(s.row_pos, 0, 9);
+            e.dispatchGroups(mtl.Size.of(ql, n, splits), mtl.Size.of(128, 1, 1));
+            e.barrier();
+            if (splits > 1) {
+                e.setPipeline(m.pipe(.gqa_merge));
+                e.setBuffer(s.po, 0, 0);
+                e.setBuffer(s.pm, 0, 1);
+                e.setBuffer(s.pl, 0, 2);
+                e.setBuffer(s.attn_o, 0, 3);
+                e.setValue(aa, 4);
+                e.dispatchGroups(mtl.Size.of(ql, n, 1), mtl.Size.of(32, 1, 1));
+                e.barrier();
+            }
+        } else if (n > st.window_rows and is_global and m.new_mm and platform.c.getenv("ERGO_OLD_ATTN") == null) {
             // the full-context layers on tfp::attention_nax (64 query rows x 32 keys a step on the tensor units)
             const kl = start + n;
             var p: [32]i32 = @splat(0);
@@ -332,7 +434,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
             e.setBuffer(s.po, 0, 3);
             e.setBuffer(s.pm, 0, 4);
             e.setBuffer(s.pl, 0, 5);
-            e.setValue(VaArgs{ .rows = @intCast(n), .q_heads = @intCast(ql), .kv_heads = @intCast(kvl), .start = @intCast(start), .splits = @intCast(vs), .per = @intCast(per), .scale = attn_scale }, 6);
+            e.setValue(VaArgs{ .rows = @intCast(n), .q_heads = @intCast(ql), .kv_heads = @intCast(kvl), .start = @intCast(start), .splits = @intCast(vs), .per = @intCast(per), .scale = attn_scale, .pad = (out.tree_bstart << 16) | (out.tree_b & 0xFFFF) }, 6);
             e.dispatchGroups(mtl.Size.of(vs, ql, 1), mtl.Size.of(32, 1, 1));
             e.barrier();
             var am = aa;
@@ -379,15 +481,32 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
         }
 
         prof.mark(m, &cb, &e, 2);
-        // 2d. wo projection + fused all-reduce + post_attn_norm + residual gate + ffn_norm
+        // 2d. wo projection + fused all-reduce + post_attn_norm + residual gate + ffn_norm (16 MiB / 1024-row RDMA slices for 28 GB/s 4xTB5!)
         if (tp.on()) {
+            if (!want_spin and n > 1024) { e.end(); cb.commit(); cb.wait(); cb = m.queue.commandBuffer(); e = cb.compute(.serial); }
             const pair = m.pair.?;
-            const slot = (try pair.gpuBegin(n * h * elem_bytes, want_spin)) orelse return error.ErgoTpNeedsGpu;
-            dispatchBf16Proj(m, e, s.attn_o, 0, L.wo, slot.wbuf, slot.send_off, n, h, ql * hd, if (use_bf16_tp) .bf16 else .f32);
-            e.barrier();
-            dispatchPairGateNorm(m, cb, &e, slot, L.post_attn_norm, L.attn_gates, s.resid, L.ffn_norm, s.x, n, 1, use_bf16_tp, want_spin);
+            const rd_step: usize = if (want_spin) n else rd_step_pre;
+            var roff: usize = 0;
+            while (roff < n) {
+                const rn = @min(n - roff, rd_step);
+                const slot = (try pair.gpuBegin(rn * row_rd_bytes, want_spin)) orelse return error.ErgoTpNeedsGpu;
+                if (tp_mode == 2) {
+                    dispatchProjMaybeQ8(m, e, s.attn_o, roff * ql * hd * 2, L.wo, L.wo_s_off, s.branch, 0, rn, h, ql * hd, .bf16);
+                    e.barrier();
+                    e.setPipeline(m.pipe(.bf16_to_q8_row));
+                    e.setBuffer(s.branch, 0, 0);
+                    e.setBuffer(slot.wbuf, slot.send_off, 1);
+                    e.setValue(Q8PackArgs{ .rows = @intCast(rn), .width = c.hidden, .row_bytes = @intCast(q8_row_bytes) }, 2);
+                    e.dispatchGroups(mtl.Size.of(rn, 1, 1), mtl.Size.of(1024, 1, 1));
+                } else {
+                    dispatchProjMaybeQ8(m, e, s.attn_o, roff * ql * hd * 2, L.wo, L.wo_s_off, slot.wbuf, slot.send_off, rn, h, ql * hd, if (tp_mode == 1) .bf16 else .f32);
+                }
+                e.barrier();
+                dispatchPairGateNorm(m, &cb, &e, slot, L.post_attn_norm, L.attn_gates, s.resid, L.ffn_norm, s.x, roff, rn, 1, tp_mode, want_spin);
+                roff += rn;
+            }
         } else {
-            dispatchBf16Proj(m, e, s.attn_o, 0, L.wo, s.branch, 0, n, h, ql * hd, .f32);
+            dispatchProjMaybeQ8(m, e, s.attn_o, 0, L.wo, L.wo_s_off, s.branch, 0, n, h, ql * hd, .f32);
             e.barrier();
             e.setPipeline(m.pipe(.local_gate_norm));
             e.setBuffer(s.branch, 0, 0);
@@ -403,7 +522,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
 
         prof.mark(m, &cb, &e, 3);
         // 2e. FFN (Dense on L0, Sparse MXFP4 MoE + Shared on L1..L63)
-        const next_norm: ?mtl.Buffer = if (li + 1 < n_layers) m.weights.layers[li + 1].attn_norm else (if (out.head and m.weights.head != null) m.weights.norm else null);
+        const next_norm: ?mtl.Buffer = if (li + 1 < n_layers) m.weights.layers[li + 1].attn_norm else (if (out.head and (m.weights.head != null or m.weights.head_q8_w != null)) m.weights.norm else null);
         const has_next: u32 = if (next_norm != null) 1 else 0;
         const next_w_buf: mtl.Buffer = next_norm orelse L.post_ffn_norm;
 
@@ -413,11 +532,28 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                 dispatchBf16Proj(m, e, s.x, 0, d.up, s.dense_act, 0, n, dl, h, .relu2);
                 e.barrier();
                 if (tp.on()) {
+                    if (!want_spin and n > 1024) { e.end(); cb.commit(); cb.wait(); cb = m.queue.commandBuffer(); e = cb.compute(.serial); }
                     const pair = m.pair.?;
-                    const slot = (try pair.gpuBegin(n * h * elem_bytes, want_spin)) orelse return error.ErgoTpNeedsGpu;
-                    dispatchBf16Proj(m, e, s.dense_act, 0, d.down, slot.wbuf, slot.send_off, n, h, dl, if (use_bf16_tp) .bf16 else .f32);
-                    e.barrier();
-                    dispatchPairGateNorm(m, cb, &e, slot, L.post_ffn_norm, L.ffn_gates, s.resid, next_w_buf, s.x, n, has_next, use_bf16_tp, want_spin);
+                    const rd_step: usize = if (want_spin) n else rd_step_pre;
+                    var roff: usize = 0;
+                    while (roff < n) {
+                        const rn = @min(n - roff, rd_step);
+                        const slot = (try pair.gpuBegin(rn * row_rd_bytes, want_spin)) orelse return error.ErgoTpNeedsGpu;
+                        if (tp_mode == 2) {
+                            dispatchBf16Proj(m, e, s.dense_act, roff * dl * 2, d.down, s.branch, 0, rn, h, dl, .bf16);
+                            e.barrier();
+                            e.setPipeline(m.pipe(.bf16_to_q8_row));
+                            e.setBuffer(s.branch, 0, 0);
+                            e.setBuffer(slot.wbuf, slot.send_off, 1);
+                            e.setValue(Q8PackArgs{ .rows = @intCast(rn), .width = c.hidden, .row_bytes = @intCast(q8_row_bytes) }, 2);
+                            e.dispatchGroups(mtl.Size.of(rn, 1, 1), mtl.Size.of(1024, 1, 1));
+                        } else {
+                            dispatchBf16Proj(m, e, s.dense_act, roff * dl * 2, d.down, slot.wbuf, slot.send_off, rn, h, dl, if (tp_mode == 1) .bf16 else .f32);
+                        }
+                        e.barrier();
+                        dispatchPairGateNorm(m, &cb, &e, slot, L.post_ffn_norm, L.ffn_gates, s.resid, next_w_buf, s.x, roff, rn, has_next, tp_mode, want_spin);
+                        roff += rn;
+                    }
                 } else {
                     dispatchBf16Proj(m, e, s.dense_act, 0, d.down, s.branch, 0, n, h, dl, .f32);
                     e.barrier();
@@ -442,7 +578,17 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                 e.setBuffer(moe.router_bias, 0, 1);
                 e.setBuffer(s.tids, 0, 2);
                 e.setBuffer(s.tw, 0, 3);
-                e.setValue(RouteArgs{ .rows = @intCast(n), .experts = c.experts, .topk = c.topk, .scale = c.routed_scale }, 4);
+                const prune_active = (n <= 16) or (platform.c.getenv("ERGO_PRUNE_PREFILL") != null);
+                var rp = out.prune;
+                if (rp.min_k == 8 and rp.max_k == 8) {
+                    if (platform.c.getenv("ERGO_ROUTE_MIN_K")) |rv| rp.min_k = @min(c.topk, @max(@as(u32, 1), std.fmt.parseInt(u32, std.mem.span(rv), 10) catch c.topk));
+                    if (platform.c.getenv("ERGO_ROUTE_MAX_K")) |rv| rp.max_k = @min(c.topk, @max(rp.min_k, std.fmt.parseInt(u32, std.mem.span(rv), 10) catch c.topk));
+                    if (platform.c.getenv("ERGO_ROUTE_TAU")) |rv| rp.tau = std.fmt.parseFloat(f32, std.mem.span(rv)) catch 0.0;
+                    if (platform.c.getenv("ERGO_ROUTE_P")) |rv| rp.cum_p = std.fmt.parseFloat(f32, std.mem.span(rv)) catch 1.0;
+                }
+                const r_min_k: u32 = if (prune_active) @min(c.topk, rp.min_k) else c.topk;
+                const r_max_k: u32 = if (prune_active) @min(c.topk, @max(r_min_k, rp.max_k)) else c.topk;
+                e.setValue(RouteArgs{ .rows = @intCast(n), .experts = c.experts, .topk = c.topk, .min_k = r_min_k, .scale = c.routed_scale, .tau = if (prune_active) rp.tau else 0.0, .cum_p = if (prune_active) rp.cum_p else 1.0, .max_k = r_max_k }, 4);
                 e.dispatchGroups(mtl.Size.of(n, 1, 1), mtl.Size.of(256, 1, 1));
                 e.barrier();
 
@@ -462,7 +608,33 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                 // Routed MXFP4 up + ReLU^2 (n > 16: hardware MMA 32x64; n == 1: r1; n <= 4: r4; n <= 16: r8)
                 const max_slots = @min(@as(usize, tp.localExperts()), total_pairs);
                 const use_xp_mma = n > 192 and platform.c.getenv("ERGO_NO_MXFP4_MMA") == null;
-                if (use_xp_mma) {
+                const use_xp32 = (!use_xp_mma) and m.new_mm and n >= 48 and platform.c.getenv("ERGO_NO_XP32") == null;
+                if (use_xp32) {
+                    e.setPipeline(m.xp_up32);
+                    e.setBuffer(s.x, 0, 0);
+                    e.setBuffer(moe.up_p, 0, 1);
+                    e.setBuffer(moe.up_s, 0, 2);
+                    e.setBuffer(s.slots, 0, 3);
+                    e.setBuffer(s.nslots, 0, 4);
+                    e.setBuffer(s.pairs, 0, 5);
+                    e.setBuffer(s.xp_act, 0, 6);
+                    e.setValue(XpArgs{ .K = c.hidden, .N = c.moe_inter, .topk = c.topk, .first = tp.e0 }, 7);
+                    e.dispatchGroups(mtl.Size.of((c.moe_inter + 63) / 64, max_slots, 1), mtl.Size.of(32, 4, 1));
+                    e.barrier();
+
+                    e.setPipeline(m.xp_down32);
+                    e.setBuffer(s.xp_act, 0, 0);
+                    e.setBuffer(moe.down_p, 0, 1);
+                    e.setBuffer(moe.down_s, 0, 2);
+                    e.setBuffer(s.slots, 0, 3);
+                    e.setBuffer(s.nslots, 0, 4);
+                    e.setBuffer(s.pairs, 0, 5);
+                    e.setBuffer(s.xp_out, 0, 6);
+                    e.setValue(XpArgs{ .K = c.moe_inter, .N = c.hidden, .topk = c.topk, .first = tp.e0 }, 7);
+                    e.dispatchGroups(mtl.Size.of((c.hidden + 63) / 64, max_slots, 1), mtl.Size.of(32, 4, 1));
+                    e.barrier();
+                } else if (use_xp_mma) {
+                    const y_tiles = if (m.new_mm) ((total_pairs + 63) / 64 + max_slots) else max_slots;
                     e.setPipeline(if (m.new_mm) m.xp_up else m.pipe(.mxfp4_up_mma));
                     e.setBuffer(s.x, 0, 0);
                     e.setBuffer(moe.up_p, 0, 1);
@@ -472,7 +644,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                     e.setBuffer(s.pairs, 0, 5);
                     e.setBuffer(s.xp_act, 0, 6);
                     e.setValue(XpArgs{ .K = c.hidden, .N = c.moe_inter, .topk = c.topk, .first = tp.e0 }, 7);
-                    e.dispatchGroups(mtl.Size.of((c.moe_inter + 63) / 64, max_slots, 1), if (m.new_mm) mtl.Size.of(32, 4, 1) else mtl.Size.of(128, 1, 1));
+                    e.dispatchGroups(mtl.Size.of((c.moe_inter + 63) / 64, y_tiles, 1), if (m.new_mm) mtl.Size.of(32, 4, 1) else mtl.Size.of(128, 1, 1));
                     e.barrier();
 
                     e.setPipeline(if (m.new_mm) m.xp_down else m.pipe(.mxfp4_down_mma));
@@ -484,7 +656,57 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                     e.setBuffer(s.pairs, 0, 5);
                     e.setBuffer(s.xp_out, 0, 6);
                     e.setValue(XpArgs{ .K = c.moe_inter, .N = c.hidden, .topk = c.topk, .first = tp.e0 }, 7);
-                    e.dispatchGroups(mtl.Size.of((c.hidden + 63) / 64, max_slots, 1), if (m.new_mm) mtl.Size.of(32, 4, 1) else mtl.Size.of(128, 1, 1));
+                    e.dispatchGroups(mtl.Size.of((c.hidden + 63) / 64, y_tiles, 1), if (m.new_mm) mtl.Size.of(32, 4, 1) else mtl.Size.of(128, 1, 1));
+                    e.barrier();
+                } else if (n <= st.window_rows and platform.c.getenv("ERGO_USE_VXP") != null) {
+                    const up_args = XpArgs{ .K = c.hidden, .N = c.moe_inter, .topk = c.topk, .first = tp.e0 };
+                    const dn_args = XpArgs{ .K = c.moe_inter, .N = c.hidden, .topk = c.topk, .first = tp.e0 };
+                    e.setPipeline(m.pipe(.mxfp4_up_v1));
+                    e.setBuffer(s.x, 0, 0);
+                    e.setBuffer(moe.up_p, 0, 1);
+                    e.setBuffer(moe.up_s, 0, 2);
+                    e.setBuffer(s.slots, 0, 3);
+                    e.setBuffer(s.nslots, 0, 4);
+                    e.setBuffer(s.pairs, 0, 5);
+                    e.setBuffer(s.xp_act, 0, 6);
+                    e.setValue(up_args, 7);
+                    e.dispatchGroups(mtl.Size.of((c.moe_inter + 31) / 32, max_slots, 1), mtl.Size.of(256, 1, 1));
+                    if (n > 1) {
+                        e.setPipeline(m.pipe(.mxfp4_up_vm));
+                        e.setBuffer(s.x, 0, 0);
+                        e.setBuffer(moe.up_p, 0, 1);
+                        e.setBuffer(moe.up_s, 0, 2);
+                        e.setBuffer(s.slots, 0, 3);
+                        e.setBuffer(s.nslots, 0, 4);
+                        e.setBuffer(s.pairs, 0, 5);
+                        e.setBuffer(s.xp_act, 0, 6);
+                        e.setValue(up_args, 7);
+                        e.dispatchGroups(mtl.Size.of((c.moe_inter + 31) / 32, max_slots, 1), mtl.Size.of(256, 1, 1));
+                    }
+                    e.barrier();
+
+                    e.setPipeline(m.pipe(.mxfp4_down_v1));
+                    e.setBuffer(s.xp_act, 0, 0);
+                    e.setBuffer(moe.down_p, 0, 1);
+                    e.setBuffer(moe.down_s, 0, 2);
+                    e.setBuffer(s.slots, 0, 3);
+                    e.setBuffer(s.nslots, 0, 4);
+                    e.setBuffer(s.pairs, 0, 5);
+                    e.setBuffer(s.xp_out, 0, 6);
+                    e.setValue(dn_args, 7);
+                    e.dispatchGroups(mtl.Size.of((c.hidden + 31) / 32, max_slots, 1), mtl.Size.of(256, 1, 1));
+                    if (n > 1) {
+                        e.setPipeline(m.pipe(.mxfp4_down_vm));
+                        e.setBuffer(s.xp_act, 0, 0);
+                        e.setBuffer(moe.down_p, 0, 1);
+                        e.setBuffer(moe.down_s, 0, 2);
+                        e.setBuffer(s.slots, 0, 3);
+                        e.setBuffer(s.nslots, 0, 4);
+                        e.setBuffer(s.pairs, 0, 5);
+                        e.setBuffer(s.xp_out, 0, 6);
+                        e.setValue(dn_args, 7);
+                        e.dispatchGroups(mtl.Size.of((c.hidden + 31) / 32, max_slots, 1), mtl.Size.of(256, 1, 1));
+                    }
                     e.barrier();
                 } else {
                     const up_k: K = if (n == 1) .mxfp4_up_r1 else if (n <= 4) .mxfp4_up_r4 else .mxfp4_up_r8;
@@ -530,9 +752,9 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                 prof.mark(m, &cb, &e, 6);
                 // Shared BF16 expert (only on shared_rank, e.g., Mac B!)
                 if (moe.shared) |sh| {
-                    dispatchBf16Proj(m, e, s.x, 0, sh.up, s.dense_act, 0, n, c.shared_inter, h, .relu2);
+                    dispatchProjMaybeQ8(m, e, s.x, 0, sh.up, sh.up_s_off, s.dense_act, 0, n, c.shared_inter, h, .relu2);
                     e.barrier();
-                    dispatchBf16Proj(m, e, s.dense_act, 0, sh.down, s.shared_out, 0, n, h, c.shared_inter, .bf16);
+                    dispatchProjMaybeQ8(m, e, s.dense_act, 0, sh.down, sh.down_s_off, s.shared_out, 0, n, h, c.shared_inter, .bf16);
                     e.barrier();
                     e.setPipeline(m.pipe(.shared_rms));
                     e.setBuffer(s.shared_out, 0, 0);
@@ -543,22 +765,41 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                 }
 
                 prof.mark(m, &cb, &e, 7);
-                // Weighted combine + fused all-reduce + post_ffn_norm + residual gate + next pre-norm
+                // Weighted combine + fused all-reduce + post_ffn_norm + residual gate + next pre-norm (16 MiB / 1024-row RDMA slices!)
                 const ca = CombineArgs{ .rows = @intCast(n), .width = c.hidden, .topk = c.topk, .has_shared = if (moe.shared != null) 1 else 0 };
                 if (tp.on()) {
+                    if (!want_spin and n > 1024) { e.end(); cb.commit(); cb.wait(); cb = m.queue.commandBuffer(); e = cb.compute(.serial); }
                     const pair = m.pair.?;
-                    const slot = (try pair.gpuBegin(n * h * elem_bytes, want_spin)) orelse return error.ErgoTpNeedsGpu;
-                    e.setPipeline(m.pipe(if (use_bf16_tp) .moe_partial_bf16 else .moe_partial_f32));
-                    e.setBuffer(slot.wbuf, slot.send_off, 0);
-                    e.setBuffer(s.xp_out, 0, 1);
-                    e.setBuffer(s.where, 0, 2);
-                    e.setBuffer(s.tw, 0, 3);
-                    e.setBuffer(s.shared_out, 0, 4);
-                    e.setValue(ca, 5);
-                    e.dispatchThreads(mtl.Size.of(h, n, 1), mtl.Size.of(256, 1, 1));
-                    e.barrier();
+                    const rd_step: usize = if (want_spin) n else rd_step_pre;
+                    var roff: usize = 0;
+                    while (roff < n) {
+                        const rn = @min(n - roff, rd_step);
+                        const ca_s = CombineArgs{ .rows = @intCast(rn), .width = c.hidden, .topk = c.topk, .has_shared = ca.has_shared };
+                        const slot = (try pair.gpuBegin(rn * row_rd_bytes, want_spin)) orelse return error.ErgoTpNeedsGpu;
+                        if (tp_mode == 2) {
+                            e.setPipeline(m.pipe(.moe_partial_q8_row));
+                            e.setBuffer(slot.wbuf, slot.send_off, 0);
+                            e.setBuffer(s.xp_out, 0, 1);
+                            e.setBuffer(s.where, roff * @as(usize, c.topk) * 4, 2);
+                            e.setBuffer(s.tw, roff * @as(usize, c.topk) * 4, 3);
+                            e.setBuffer(s.shared_out, roff * h * 2, 4);
+                            e.setValue(ca_s, 5);
+                            e.dispatchGroups(mtl.Size.of(rn, 1, 1), mtl.Size.of(1024, 1, 1));
+                        } else {
+                            e.setPipeline(m.pipe(if (tp_mode == 1) .moe_partial_bf16 else .moe_partial_f32));
+                            e.setBuffer(slot.wbuf, slot.send_off, 0);
+                            e.setBuffer(s.xp_out, 0, 1);
+                            e.setBuffer(s.where, roff * @as(usize, c.topk) * 4, 2);
+                            e.setBuffer(s.tw, roff * @as(usize, c.topk) * 4, 3);
+                            e.setBuffer(s.shared_out, roff * h * 2, 4);
+                            e.setValue(ca_s, 5);
+                            e.dispatchThreads(mtl.Size.of(h, rn, 1), mtl.Size.of(256, 1, 1));
+                        }
+                        e.barrier();
 
-                    dispatchPairGateNorm(m, cb, &e, slot, L.post_ffn_norm, L.ffn_gates, s.resid, next_w_buf, s.x, n, has_next, use_bf16_tp, want_spin);
+                        dispatchPairGateNorm(m, &cb, &e, slot, L.post_ffn_norm, L.ffn_gates, s.resid, next_w_buf, s.x, roff, rn, has_next, tp_mode, want_spin);
+                        roff += rn;
+                    }
                 } else {
                     e.setPipeline(m.pipe(.moe_partial_f32));
                     e.setBuffer(s.branch, 0, 0);
@@ -585,7 +826,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
         }
         prof.mark(m, &cb, &e, 8);
         // Capture target tap for Ergo-dspark (target_layer_ids = [1, 16, 31, 46, 61]; tap_shift=0 -> 1,16,31,46,61; tap_shift=1 -> 0,15,30,45,60)
-        if (out.capture_taps and tp.rank == 0) {
+        if (out.capture_taps) {
             const li_adj = li + out.tap_shift;
             const tap_slot: ?u32 = switch (li_adj) {
                 1 => 0,
@@ -606,7 +847,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
             }
         }
         // For prefill (n > 16, SharedEvent), flush CB every 16 layers so cold 397+193 GiB page-table wiring never hits macOS 10s CB watchdog!
-        if (!want_spin and (li < 4 or (li + 1) % 8 == 0) and li + 1 < n_layers) {
+        if (!want_spin and !m.warmed and li < 4 and li + 1 < n_layers) {
             e.end();
             cb.commit();
             cb.wait();
@@ -620,25 +861,93 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
     }
 
     if (prof.on) std.debug.print("ergo prof rank {d} rows {d} ms: qkv {d:.2} qk_rope {d:.2} attn {d:.2} wo+x {d:.2} route {d:.2} experts {d:.2} xp_norm {d:.2} shared {d:.2} combine+x {d:.2} embed {d:.2}\n", .{ tp.rank, n, prof.t[0], prof.t[1], prof.t[2], prof.t[3], prof.t[4], prof.t[5], prof.t[6], prof.t[7], prof.t[8], prof.t[9] });
-    // 3. Final LM Head (Rank 0 only; s.x already holds final RMSNorm(resid) in BF16!)
-    if (out.head) if (m.weights.head) |head_w| {
-        const lrows = if (out.all_logits and n <= s.logits_rows) n else 1;
-        const x_off = if (lrows == 1) (n - 1) * h * 2 else 0;
-        dispatchBf16Proj(m, e, s.x, x_off, head_w, s.logits, 0, lrows, c.vocab, h, .f32);
-        e.barrier();
-        e.setPipeline(m.pipe(.argmax_f32));
-        e.setBuffer(s.logits, 0, 0);
-        e.setBuffer(s.argmax, 0, 1);
-        e.setValue(extern struct { rows: u32, vocab: u32 }{ .rows = @intCast(lrows), .vocab = c.vocab }, 2);
-        e.dispatchGroups(mtl.Size.of(lrows, 1, 1), mtl.Size.of(1024, 1, 1));
-        e.barrier();
-    };
+    // 3. Final LM Head (TP-sharded Q8_0 across BOTH Macs -> 1.4ms, or Rank-0 BF16 fallback!)
+    var sharded_lrows: usize = 0;
+    if (out.head) {
+        if (m.weights.head_q8_w) |hqw| {
+            const lrows = if (out.all_logits and n <= s.logits_rows) n else 1;
+            const x_off = if (lrows == 1) (n - 1) * h * 2 else 0;
+            const lv: u32 = m.weights.head_v1 - m.weights.head_v0;
+            e.setPipeline(m.pipe(.q8_mv_f32));
+            e.setBuffer(s.x, x_off, 0);
+            e.setBuffer(hqw, 0, 1);
+            e.setBuffer(m.weights.head_q8_s.?, 0, 2);
+            e.setBuffer(s.logits, 0, 3);
+            e.setValue(extern struct { rows: u32, n: u32, k: u32, pad: u32 }{ .rows = @intCast(lrows), .n = lv, .k = c.hidden, .pad = 0 }, 4);
+            e.dispatchGroups(mtl.Size.of((lv + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+            e.barrier();
+            e.setPipeline(m.pipe(.argmax_val_f32));
+            e.setBuffer(s.logits, 0, 0);
+            e.setBuffer(s.argmax, 0, 1);
+            e.setBuffer(s.argmax_val, 0, 2);
+            e.setValue(extern struct { rows: u32, vocab: u32, v0: u32, pad: u32 }{ .rows = @intCast(lrows), .vocab = lv, .v0 = m.weights.head_v0, .pad = 0 }, 3);
+            e.dispatchGroups(mtl.Size.of(lrows, 1, 1), mtl.Size.of(1024, 1, 1));
+            e.barrier();
+            sharded_lrows = lrows;
+        } else if (m.weights.head) |head_w| {
+            const lrows = if (out.all_logits and n <= s.logits_rows) n else 1;
+            const x_off = if (lrows == 1) (n - 1) * h * 2 else 0;
+            dispatchBf16Proj(m, e, s.x, x_off, head_w, s.logits, 0, lrows, c.vocab, h, .f32);
+            e.barrier();
+            e.setPipeline(m.pipe(.argmax_f32));
+            e.setBuffer(s.logits, 0, 0);
+            e.setBuffer(s.argmax, 0, 1);
+            e.setValue(extern struct { rows: u32, vocab: u32 }{ .rows = @intCast(lrows), .vocab = c.vocab }, 2);
+            e.dispatchGroups(mtl.Size.of(lrows, 1, 1), mtl.Size.of(1024, 1, 1));
+            e.barrier();
+        }
+    }
 
     e.end();
     cb.commit();
     cb.wait();
     if (cb.failure()) |msg| {
         std.log.err("ergo forward GPU failed: {s}", .{msg});
+        return error.GpuFailed;
+    }
+    if (sharded_lrows > 0) if (m.pair) |pair| {
+        const PairMax = extern struct { val: f32, id: u32 };
+        var mine: [80]PairMax = undefined;
+        var peer: [80]PairMax = undefined;
+        const ids_s = s.argmax.slice(u32, sharded_lrows);
+        const vals_s = s.argmax_val.slice(f32, sharded_lrows);
+        for (0..sharded_lrows) |ri| mine[ri] = .{ .val = vals_s[ri], .id = ids_s[ri] };
+        try pair.swap(std.mem.sliceAsBytes(mine[0..sharded_lrows]), std.mem.sliceAsBytes(peer[0..sharded_lrows]));
+        for (0..sharded_lrows) |ri| {
+            if (peer[ri].val > mine[ri].val or (peer[ri].val == mine[ri].val and peer[ri].id < mine[ri].id)) {
+                ids_s[ri] = peer[ri].id;
+            }
+        }
+    };
+    @constCast(m).warmed = true;
+}
+
+/// Compact Branch-B KV rows (and optional Rank-0 DSpark taps) after a tree-verification Branch-B win.
+pub fn compactTree(m: *const Model, cache: *st.Cache, s: ?*st.Scratch, start: usize, dst_off: u32, src_off: u32, count: u32) !void {
+    if (count == 0) return;
+    const c = &m.config;
+    const kv_stride: u32 = @intCast(@as(usize, m.tp.localKv()) * c.head_dim);
+    const cb = m.queue.commandBuffer();
+    const e = cb.compute(.serial);
+    e.setPipeline(m.pipe(.kv_copy_rows));
+    for (cache.layers) |lk| {
+        e.setBuffer(lk.k, 0, 0);
+        e.setBuffer(lk.v, 0, 1);
+        e.setValue(KvCopyArgs{ .start = @intCast(start), .dst_off = dst_off, .src_off = src_off, .count = count, .ring = @intCast(lk.ring), .stride = kv_stride }, 2);
+        e.dispatchThreads(mtl.Size.of(kv_stride, count, 1), mtl.Size.of(256, 1, 1));
+    }
+    if (s) |sc| if (m.tp.rank == 0) {
+        const tap_stride: u32 = 5 * c.hidden;
+        e.setPipeline(m.pipe(.tap_copy_rows));
+        e.setBuffer(sc.taps, 0, 0);
+        e.setValue(KvCopyArgs{ .start = 0, .dst_off = dst_off, .src_off = src_off, .count = count, .ring = 1, .stride = tap_stride }, 1);
+        e.dispatchThreads(mtl.Size.of(tap_stride, count, 1), mtl.Size.of(256, 1, 1));
+    };
+    e.end();
+    cb.commit();
+    cb.wait();
+    if (cb.failure()) |msg| {
+        std.log.err("ergo compactTree GPU failed: {s}", .{msg});
         return error.GpuFailed;
     }
 }

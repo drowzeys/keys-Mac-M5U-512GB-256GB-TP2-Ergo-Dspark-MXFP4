@@ -1,31 +1,36 @@
 #!/bin/bash
-# Amazon Ergo (MXFP4) on a 512 GB + 256 GB M5 Ultra pair: one run of the two-rank driver.
+# Amazon Ergo (MXFP4) on a 512 GB + 256 GB M5 Ultra pair: one run of the two-rank Champion v2.0 driver.
 #
 #   ergo/run_pair.sh TAG [NAME=VALUE ...]
 #
-# Run on the 512 GB Mac from the repository root, after `zig build tf-ergo-tp -Doptimize=ReleaseFast` and with
-# ergo/pair.conf filled in (see ergo/pair.conf.example). NAME=VALUE pairs go to both ranks' environment:
+# Run on the 512 GB Mac from the repository root, after ergo/oneshot-ergo.sh (which downloads the prebuilt ARM64
+# binaries and writes ergo/pair.conf). NAME=VALUE pairs go to both ranks' environment:
 #
-#   ERGO_BENCH_PACK=1 ERGO_MAX=256 ERGO_DSPARK=DIR     plain and drafted decode on three prompts
-#   ERGO_CTX_SWEEP=1 ERGO_CONTEXT=256000 ERGO_DSPARK=DIR   first token, prompt speed and decode at 8K ... 250K
-#   ERGO_MAX=200                                       the prompt named by PROMPT (default code_chat.ids), then 200 tokens
-#   ERGO_LAYERS=4 ERGO_DUMP=FILE                       a 4-layer slice (kernel checks; it cannot generate)
+#   Champion Fastest (57.9 Rust / 39.8 CoT / 36.5 prose / 33.6 plain / 0.48s TTFT):
+#     ERGO_BENCH_PACK=1 ERGO_MAX=256 ERGO_DSPARK=$DSPARK ERGO_ROUTE_MIN_K=4 ERGO_ROUTE_MAX_K=6 ERGO_ROUTE_TAU=0.60 ERGO_ROUTE_P=0.78
+#   100% Stock k=8 (30.0 plain / 32.8-35.0 prose-CoT / 48-49 code / 1,044 tok/s prefill):
+#     ERGO_BENCH_PACK=1 ERGO_MAX=256 ERGO_DSPARK=$DSPARK
+#   Prune Sweep (compares Stock k=8, PRUNE_5_7, PRUNE_4_6, PRUNE_K5 in ONE 64L load):
+#     ERGO_PRUNE_SWEEP=1 ERGO_MAX=256 ERGO_DSPARK=$DSPARK
+#   8K -> 250K Context Sweep (1,044 tok/s prefill, flat 8-9ms DSpark):
+#     PROMPT=prose_chat.ids ERGO_TP_EXPERTS=183 ERGO_CTX_SWEEP=1 ERGO_CONTEXT=251000 ERGO_SWEEP_DEC=64 ERGO_DSPARK=$DSPARK
+#   Concurrency Benchmark (C=1..8, Keys-Concurrency-Patch + DFlash2 taper, up to 71.9 tok/s):
+#     ERGO_CONC_BENCH=1 ERGO_CONC_SLOTS=8 ERGO_DSPARK_SLOTS=8 ERGO_DSPARK=$DSPARK
 #
 # PROMPT names a file in ergo/prompts (token ids). Logs: run/TAG-r0.log, run/TAG-r1.log, run/TAG-mg0.log.
-# The 256 GB Mac holds no weights on disk: it reads its share from this Mac over the Thunderbolt links.
 # Nothing here uses sudo. Each rank runs under ergo/memguard.py.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
 CONF="${ERGO_PAIR_CONF:-$HERE/pair.conf}"
-[ -f "$CONF" ] || { echo "missing $CONF (copy ergo/pair.conf.example)"; exit 2; }
+[ -f "$CONF" ] || { echo "missing $CONF (copy ergo/pair.conf.example or run ergo/oneshot-ergo.sh)"; exit 2; }
 # shellcheck disable=SC1090
 source "$CONF"
-[ $# -ge 1 ] || { sed -n 2,16p "$0"; exit 2; }
+[ $# -ge 1 ] || { sed -n 2,21p "$0"; exit 2; }
 TAG="$1"; shift
 EXTRA="$*"
 BIN="$ROOT/zig-out/bin/tf-ergo-tp"
-[ -x "$BIN" ] || { echo "build first: zig build tf-ergo-tp -Doptimize=ReleaseFast"; exit 2; }
+[ -x "$BIN" ] || { echo "missing $BIN (run ergo/oneshot-ergo.sh to fetch prebuilt binaries, or zig build tf-ergo-tp -Doptimize=ReleaseFast)"; exit 2; }
 RUN="$ROOT/run"; mkdir -p "$RUN"
 PROMPT="${PROMPT:-code_chat.ids}"
 PORT="${TP_PORT:-$(( 7900 + RANDOM % 2000 ))}"
@@ -48,7 +53,7 @@ PY
 REMOTE_SPEC="$(echo "$SPEC" | sed -n 1p)"
 A_IPS="$(echo "$SPEC" | sed -n 2p)"
 
-# 2. the weight server for rank 1 (reads the shards without filling the file cache)
+# 2. the weight server for rank 1 (uses prebuilt run/ergo_shard_srv if present; compiles only as fallback)
 if ! pgrep -f "ergo_shard_srv .* $SHARD_PORT " >/dev/null; then
   [ -x "$RUN/ergo_shard_srv" ] || cc -O2 -o "$RUN/ergo_shard_srv" "$HERE/shard_srv.c" -lpthread
   # shellcheck disable=SC2086
@@ -64,7 +69,7 @@ scp -q -o BatchMode=yes "$RUN/tp1.json" "$HERE/memguard.py" "$PEER:$PEER_DIR/" <
 scp -q -o BatchMode=yes "$MODEL/config.json" "$MODEL/generation_config.json" "$MODEL/model.safetensors.index.json" \
   "$MODEL/tokenizer.json" "$HERE"/prompts/*.ids "$PEER:$PEER_DIR/meta/" < /dev/null
 
-EXTRA="ERGO_TP_EXPERTS=${EXPERTS:-176} $EXTRA"
+EXTRA="ERGO_TP_EXPERTS=${EXPERTS:-174} ERGO_CHUNK=${CHUNK:-4096} ERGO_DSPARK_Q=${DSPARK_Q:-4} $EXTRA"
 # 4. rank 1 over ssh, rank 0 here, each under its memory guard
 $SSH "$PEER" "script -q /dev/null bash -c 'env ERGO_REMOTE_SHARDS=$REMOTE_SPEC ERGO_TP_SETTINGS=$PEER_DIR/tp1.json ERGO_TP_RANK=1 $EXTRA $PEER_DIR/tf-ergo-tp $PEER_DIR/meta $PEER_DIR/meta/$PROMPT & Q=\$!; python3 $PEER_DIR/memguard.py --pid \$Q --min-gb ${GUARD_B:-42} >$PEER_DIR/memguard.log 2>&1 & G=\$!; wait \$Q; RC=\$?; kill \$G 2>/dev/null; exit \$RC' < /dev/null" \
   > "$RUN/${TAG}-r1.log" 2>&1 &
@@ -78,7 +83,7 @@ wait $P1
 RC1=$?
 set -e
 echo "== $TAG: rank 0 exit $RC0, rank 1 exit $RC1"
-grep -a "BENCH\|SWEEP\|prefill:\|decode:\|dspark stats\|^text:\|loaded in\|kept wired\|memguard\|rror\|Killed" "$RUN/${TAG}-r0.log" "$RUN/${TAG}-mg0.log" | cut -c1-400 || true
+grep -a "BENCH\|SWEEP\|CONC\|PRUNE_SWEEP\|prefill:\|decode:\|dspark stats\|^text:\|loaded in\|kept wired\|memguard\|rror\|Killed" "$RUN/${TAG}-r0.log" "$RUN/${TAG}-mg0.log" | cut -c1-400 || true
 grep -a "loaded in\|kept wired\|rror\|Killed" "$RUN/${TAG}-r1.log" | cut -c1-300 || true
 $SSH "$PEER" "grep -a killing $PEER_DIR/memguard.log" 2>/dev/null | sed "s/^/second Mac: /" || true
 exit $((RC0 | RC1))

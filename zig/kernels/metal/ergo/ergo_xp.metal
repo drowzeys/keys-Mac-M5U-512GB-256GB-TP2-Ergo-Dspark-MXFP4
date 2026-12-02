@@ -295,9 +295,8 @@ inline void am_step(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>& r
             acc[m][j][c] += s * p0 + b0 * xr0;
             acc[m][j][4 + c] += s * p1 + b1 * xr1;
 #else
-            const float b = sg[64 + col];
-            acc[m][j][c] += s * part[m][j][c] + b * xr0;
-            acc[m][j][4 + c] += s * part[m][j][4 + c] + b * xr1;
+            acc[m][j][c] += s * part[m][j][c];
+            acc[m][j][4 + c] += s * part[m][j][4 + c];
 #endif
           }
         }
@@ -339,7 +338,7 @@ inline void am_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>&
 #endif
     if (TF_GROUP == 32 || t % 2 == 0) {
       sb[g_mine * 128 + t / 2] = ergo_e8m0x(scales[g_mine]);
-      sb[g_mine * 128 + 64 + t / 2] = 0.0f;
+      
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 #if TF_GROUP == 128
@@ -489,7 +488,54 @@ struct ErgoXpArgs { uint K, N, topk, first; };
 // A routed expert a threadgroup row (the route plan's slots: expert, first sorted row, rows), 64 outputs a column.
 // up: x rows by pairs[sorted row] / topk, ReLU^2 of the bf16 sums; down: the sorted rows themselves.
 // Grid (N / 64, slots), 128 threads.
+// Parallel 64-row tile mapper over route_plan slots: eliminates hot-expert tail stragglers!
+inline bool ergo_slot_tile(const device uint* slots, uint ns, uint tile_id, uint lane,
+                           thread uint& e, thread uint& first, thread uint& rows) {
+  uint before = 0u;
+  for (uint base = 0u; base < ns; base += 32u) {
+    const uint s = base + lane;
+    const uint cnt = (s < ns) ? slots[3u * s + 2u] : 0u;
+    const uint nt = (cnt + 63u) >> 6;
+    const uint upto = before + simd_prefix_inclusive_sum(nt);
+    const uint owner = simd_sum(uint(upto <= tile_id));
+    if (owner < 32u) {
+      const uint idx = base + owner;
+      const uint prev_tiles = simd_shuffle(upto - nt, ushort(owner));
+      const uint off = (tile_id - prev_tiles) * 64u;
+      e = slots[3u * idx];
+      first = slots[3u * idx + 1u] + off;
+      rows = min(64u, slots[3u * idx + 2u] - off);
+      return true;
+    }
+    before = simd_shuffle(upto, ushort(31));
+  }
+  return false;
+}
+
 #define ERGO_XP(NAME, ORDER, RELU2)                                                                                     \
+  [[kernel]] void NAME(const device bfloat* X [[buffer(0)]], const device uint32_t* Wp [[buffer(1)]],                  \
+                       const device uchar* Ws [[buffer(2)]], const device uint* slots [[buffer(3)]],                    \
+                       const device uint* nslots [[buffer(4)]], const device uint* pairs [[buffer(5)]],                 \
+                       device bfloat* out [[buffer(6)]], constant ErgoXpArgs& a [[buffer(7)]],                          \
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],             \
+                       uint3 tg [[threadgroup_position_in_grid]]) {                                                     \
+    threadgroup bfloat tile[64 * PAD];                                                                                  \
+    threadgroup float sb[NG * 128];                                                                                     \
+    uint e, first, rows;                                                                                                \
+    if (!ergo_slot_tile(slots, nslots[0], tg.y, lane, e, first, rows)) return;                                          \
+    const int col = int(tg.x) * 64;                                                                                     \
+    am_block<64>(X, int(a.K), (const device float*)X, 0, int(first), int(rows), int(a.K),                               \
+                 int(a.N), col, long(e - a.first) * long(a.N) + col, Wp, Ws, nullptr, out, tile, sb, sg, lane,          \
+                 nullptr, ORDER ? (const device int32_t*)pairs : nullptr, ORDER ? int(a.topk) : 1, RELU2);              \
+  }
+ERGO_XP(ergo_xp_up_mm, true, true)
+ERGO_XP(ergo_xp_down_mm, false, false)
+
+ERGO_XP(ergo_xp_up_mm128, true, true)
+ERGO_XP(ergo_xp_down_mm128, false, false)
+
+// BM=32 MXFP4 NAX kernel for short prompts (32..192 tokens): TM=1 (half register pressure, zero wasted half-tile!).
+#define ERGO_XP32(NAME, ORDER, RELU2)                                                                                   \
   [[kernel]] void NAME(const device bfloat* X [[buffer(0)]], const device uint32_t* Wp [[buffer(1)]],                  \
                        const device uchar* Ws [[buffer(2)]], const device uint* slots [[buffer(3)]],                    \
                        const device uint* nslots [[buffer(4)]], const device uint* pairs [[buffer(5)]],                 \
@@ -501,11 +547,11 @@ struct ErgoXpArgs { uint K, N, topk, first; };
     if (tg.y >= nslots[0]) return;                                                                                      \
     const uint e = slots[3u * tg.y], first = slots[3u * tg.y + 1u], count = slots[3u * tg.y + 2u];                      \
     const int col = int(tg.x) * 64;                                                                                     \
-    for (uint r0 = 0u; r0 < count; r0 += 64u) {                                                                         \
-      am_block<64>(X, int(a.K), (const device float*)X, 0, int(first + r0), int(min(64u, count - r0)), int(a.K),       \
+    for (uint r0 = 0u; r0 < count; r0 += 32u) {                                                                         \
+      am_block<32>(X, int(a.K), (const device float*)X, 0, int(first + r0), int(min(32u, count - r0)), int(a.K),       \
                    int(a.N), col, long(e - a.first) * long(a.N) + col, Wp, Ws, nullptr, out, tile, sb, sg, lane,        \
                    nullptr, ORDER ? (const device int32_t*)pairs : nullptr, ORDER ? int(a.topk) : 1, RELU2);            \
     }                                                                                                                   \
   }
-ERGO_XP(ergo_xp_up_mm, true, true)
-ERGO_XP(ergo_xp_down_mm, false, false)
+ERGO_XP32(ergo_xp_up_mm32, true, true)
+ERGO_XP32(ergo_xp_down_mm32, false, false)

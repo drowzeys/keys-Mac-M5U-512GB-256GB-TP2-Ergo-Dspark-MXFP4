@@ -17,8 +17,10 @@ pub const DenseMlp = struct {
 };
 
 pub const SharedExpert = struct {
-    up: mtl.Buffer,    // bf16 [shared_inter, hidden]
-    down: mtl.Buffer,  // bf16 [hidden, shared_inter]
+    up: mtl.Buffer,    // bf16 OR packed q8 (w @ 0, f16 s @ up_s_off)
+    up_s_off: usize = 0,
+    down: mtl.Buffer,  // bf16 OR packed q8 (w @ 0, f16 s @ down_s_off)
+    down_s_off: usize = 0,
     norm: mtl.Buffer,  // f32 [hidden]
 };
 
@@ -47,8 +49,10 @@ pub const Layer = struct {
     ffn_gates: mtl.Buffer,      // f32 [2 * hidden]
     q_norm: mtl.Buffer,         // f32 [head_dim]
     k_norm: mtl.Buffer,         // f32 [head_dim]
-    wqkv: mtl.Buffer,           // bf16 [(q_local + 2*kv_local)*head_dim, hidden]
-    wo: mtl.Buffer,             // bf16 [hidden, q_local*head_dim]
+    wqkv: mtl.Buffer,           // bf16 OR packed q8
+    wqkv_s_off: usize = 0,
+    wo: mtl.Buffer,             // bf16 OR packed q8
+    wo_s_off: usize = 0,
     ffn: Ffn,
 };
 
@@ -57,6 +61,10 @@ pub const Weights = struct {
     embed: ?mtl.Buffer = null, // f32 [vocab, hidden] (rank 0 only)
     norm: mtl.Buffer,          // f32 [hidden]
     head: ?mtl.Buffer = null,  // bf16 [vocab, hidden] (rank 0 only)
+    head_q8_w: ?mtl.Buffer = null,
+    head_q8_s: ?mtl.Buffer = null,
+    head_v0: u32 = 0,
+    head_v1: u32 = 0,
     layers: []Layer,
     resident_bytes: usize = 0,
 
@@ -64,6 +72,8 @@ pub const Weights = struct {
         if (w.embed) |b| b.deinit();
         w.norm.deinit();
         if (w.head) |b| b.deinit();
+        if (w.head_q8_w) |b| b.deinit();
+        if (w.head_q8_s) |b| b.deinit();
         for (w.layers) |l| {
             inline for (.{ l.attn_norm, l.post_attn_norm, l.attn_gates, l.ffn_norm, l.post_ffn_norm, l.ffn_gates, l.q_norm, l.k_norm, l.wqkv, l.wo }) |b| b.deinit();
             switch (l.ffn) {
@@ -88,6 +98,8 @@ pub const Weights = struct {
         if (w.embed) |b| try list.append(gpa, b);
         try list.append(gpa, w.norm);
         if (w.head) |b| try list.append(gpa, b);
+        if (w.head_q8_w) |b| try list.append(gpa, b);
+        if (w.head_q8_s) |b| try list.append(gpa, b);
         for (w.layers) |l| {
             inline for (.{ l.attn_norm, l.post_attn_norm, l.attn_gates, l.ffn_norm, l.post_ffn_norm, l.ffn_gates, l.q_norm, l.k_norm, l.wqkv, l.wo }) |b| try list.append(gpa, b);
             switch (l.ffn) {
@@ -538,6 +550,179 @@ fn loadWqkvSliced(device: mtl.Device, sh: *const ShardHandle, name: []const u8, 
     return buf;
 }
 
+
+fn q8HeadWorker(src: [*]const u16, dst_w: [*]i8, dst_s: [*]f16, n0: usize, n1: usize, k: usize) void {
+    const groups = k >> 5;
+    for (n0..n1) |r| {
+        const sr = src + r * k;
+        const wr = dst_w + r * k;
+        const srow = dst_s + r * groups;
+        for (0..groups) |g| {
+            const sg = sr + g * 32;
+            var amax: f32 = 0.0;
+            var vals: [32]f32 = undefined;
+            for (0..32) |i| {
+                const v: f32 = @bitCast(@as(u32, sg[i]) << 16);
+                vals[i] = v;
+                const av = @abs(v);
+                if (av > amax) amax = av;
+            }
+            const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
+            const inv: f32 = if (sc > 0.0) 1.0 / sc else 0.0;
+            srow[g] = @floatCast(sc);
+            const wg = wr + g * 32;
+            for (0..32) |i| wg[i] = @intCast(std.math.clamp(@as(i32, @intFromFloat(@round(vals[i] * inv))), -127, 127));
+        }
+    }
+}
+
+fn loadHeadQ8Slice(gpa: std.mem.Allocator, device: mtl.Device, sh: *const ShardHandle, v0: usize, v1: usize, k: usize, total_bytes: *usize) !struct { w: mtl.Buffer, s: mtl.Buffer } {
+    const n = v1 - v0;
+    const e = try sh.entry("output.weight");
+    const row_b = k * 2;
+    const tmp = try gpa.alloc(u8, n * row_b);
+    defer gpa.free(tmp);
+    try sh.readParallel(sh.data_start + e.begin + v0 * row_b, tmp);
+    const groups = k >> 5;
+    const wb = try device.buffer(n * k, opt_shared);
+    errdefer wb.deinit();
+    const sb = try device.buffer(n * groups * 2, opt_shared);
+    errdefer sb.deinit();
+    const src_u16: [*]const u16 = @ptrCast(@alignCast(tmp.ptr));
+    const dst_w: [*]i8 = @ptrCast(wb.contents());
+    const dst_s: [*]f16 = @ptrCast(@alignCast(sb.contents()));
+    const n_thr: usize = 8;
+    var threads: [8]?std.Thread = @splat(null);
+    const step = (n + n_thr - 1) / n_thr;
+    for (0..n_thr) |ti| {
+        const a0 = ti * step;
+        const a1 = @min(n, a0 + step);
+        if (a0 < a1) threads[ti] = try std.Thread.spawn(.{}, q8HeadWorker, .{ src_u16, dst_w, dst_s, a0, a1, k });
+    }
+    for (threads) |th| if (th) |t| t.join();
+    total_bytes.* += n * k + n * groups * 2;
+    return .{ .w = wb, .s = sb };
+}
+
+
+const PackedQ8 = struct { buf: mtl.Buffer, s_off: usize };
+fn quantizeCpuPackedQ8(device: mtl.Device, src_u16: [*]const u16, n: usize, k: usize, transposed: bool, total_bytes: *usize) !PackedQ8 {
+    const groups = k >> 5;
+    const s_off = std.mem.alignForward(usize, n * k, 64);
+    const total = s_off + n * groups * 2;
+    const buf = try device.buffer(@max(total, 64), opt_shared);
+    errdefer buf.deinit();
+    const dst_w: [*]i8 = @ptrCast(buf.contents());
+    const dst_s: [*]f16 = @ptrCast(@alignCast(buf.contents() + s_off));
+    const Ctx = struct {
+        src: [*]const u16,
+        dw: [*]i8,
+        ds: [*]f16,
+        n0: usize,
+        n1: usize,
+        n_tot: usize,
+        k: usize,
+        tr: bool,
+        fn run(ctx: *@This()) void {
+            const g_cnt = ctx.k >> 5;
+            for (ctx.n0..ctx.n1) |r| {
+                const wr = ctx.dw + r * ctx.k;
+                const srow = ctx.ds + r * g_cnt;
+                for (0..g_cnt) |g| {
+                    var amax: f32 = 0.0;
+                    var vals: [32]f32 = undefined;
+                    const base_k = g * 32;
+                    if (!ctx.tr) {
+                        const sg = ctx.src + r * ctx.k + base_k;
+                        for (0..32) |j| {
+                            const v: f32 = @bitCast(@as(u32, sg[j]) << 16);
+                            vals[j] = v;
+                            const av = @abs(v);
+                            if (av > amax) amax = av;
+                        }
+                    } else {
+                        for (0..32) |j| {
+                            const v: f32 = @bitCast(@as(u32, ctx.src[(base_k + j) * ctx.n_tot + r]) << 16);
+                            vals[j] = v;
+                            const av = @abs(v);
+                            if (av > amax) amax = av;
+                        }
+                    }
+                    const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
+                    const inv: f32 = if (sc > 0.0) 1.0 / sc else 0.0;
+                    srow[g] = @floatCast(sc);
+                    const wg = wr + base_k;
+                    for (0..32) |j| {
+                        wg[j] = @intCast(std.math.clamp(@as(i32, @intFromFloat(@round(vals[j] * inv))), -127, 127));
+                    }
+                }
+            }
+        }
+    };
+    const nt: usize = @min(@as(usize, 8), @max(@as(usize, 1), n / 256));
+    var ctxs: [8]Ctx = undefined;
+    var ths: [8]?std.Thread = @splat(null);
+    const step = (n + nt - 1) / nt;
+    for (0..nt) |ti| {
+        const a0 = ti * step;
+        const a1 = @min(n, a0 + step);
+        if (a0 < a1) {
+            ctxs[ti] = .{ .src = src_u16, .dw = dst_w, .ds = dst_s, .n0 = a0, .n1 = a1, .n_tot = n, .k = k, .tr = transposed };
+            ths[ti] = try std.Thread.spawn(.{}, Ctx.run, .{&ctxs[ti]});
+        }
+    }
+    for (ths) |th| if (th) |t| t.join();
+    total_bytes.* += total;
+    return .{ .buf = buf, .s_off = s_off };
+}
+
+fn loadWqkvPackedQ8(device: mtl.Device, sh: *const ShardHandle, name: []const u8, c: *const cfg.Config, tp: cfg.Tp, cpu_tmp: []u8, total_bytes: *usize) !PackedQ8 {
+    const e = try sh.entry(name);
+    const h: usize = c.hidden;
+    const hd: usize = c.head_dim;
+    const q_rows = @as(usize, tp.localQ()) * hd;
+    const kv_rows = @as(usize, tp.localKv()) * hd;
+    const total_rows = q_rows + 2 * kv_rows;
+    const base = sh.data_start + e.begin;
+    const q_len = q_rows * h * 2;
+    const kv_len = kv_rows * h * 2;
+    try sh.readParallel(base + @as(usize, tp.q0) * hd * h * 2, cpu_tmp[0..q_len]);
+    try sh.readParallel(base + (@as(usize, c.heads) * hd + @as(usize, tp.kv0) * hd) * h * 2, cpu_tmp[q_len .. q_len + kv_len]);
+    try sh.readParallel(base + (@as(usize, c.heads + c.kv_heads) * hd + @as(usize, tp.kv0) * hd) * h * 2, cpu_tmp[q_len + kv_len .. q_len + 2 * kv_len]);
+    const src_u16: [*]const u16 = @ptrCast(@alignCast(cpu_tmp.ptr));
+    return try quantizeCpuPackedQ8(device, src_u16, total_rows, h, false, total_bytes);
+}
+
+fn loadColSlicedPackedQ8(gpa: std.mem.Allocator, device: mtl.Device, sh: *const ShardHandle, name: []const u8, out_rows: usize, full_k: usize, k0: usize, k1: usize, cpu_tmp: []u8, total_bytes: *usize) !PackedQ8 {
+    const e = try sh.entry(name);
+    const lk = k1 - k0;
+    const dst_u16: [*]u16 = @ptrCast(@alignCast(cpu_tmp.ptr));
+    if (k0 == 0 and k1 == full_k) {
+        try sh.readParallel(sh.data_start + e.begin, cpu_tmp[0 .. out_rows * lk * 2]);
+    } else {
+        const blk_rows: usize = 64;
+        const blk = try gpa.alloc(u16, blk_rows * full_k);
+        defer gpa.free(blk);
+        var r: usize = 0;
+        while (r < out_rows) {
+            const rn = @min(blk_rows, out_rows - r);
+            try sh.readExact(sh.data_start + e.begin + r * full_k * 2, std.mem.sliceAsBytes(blk[0 .. rn * full_k]));
+            for (0..rn) |j| @memcpy(dst_u16[(r + j) * lk ..][0..lk], blk[j * full_k + k0 ..][0..lk]);
+            r += rn;
+        }
+    }
+    return try quantizeCpuPackedQ8(device, dst_u16, out_rows, lk, false, total_bytes);
+}
+
+fn loadTransposedPackedQ8(device: mtl.Device, sh: *const ShardHandle, name: []const u8, k_in: usize, n_out: usize, cpu_tmp: []u8, total_bytes: *usize) !PackedQ8 {
+    const e = try sh.entry(name);
+    const nbytes = k_in * n_out * 2;
+    if (e.end - e.begin != nbytes) return error.BadSharedShape;
+    try sh.readParallel(sh.data_start + e.begin, cpu_tmp[0..nbytes]);
+    const src_u16: [*]const u16 = @ptrCast(@alignCast(cpu_tmp.ptr));
+    return try quantizeCpuPackedQ8(device, src_u16, n_out, k_in, true, total_bytes);
+}
+
 pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const u8, c: *const cfg.Config, tp: cfg.Tp, max_layers: ?u32) !Weights {
     _ = io;
     const n_layers: usize = @min(@as(usize, max_layers orelse c.layers), @as(usize, c.layers));
@@ -556,8 +741,26 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
     errdefer if (embed) |b| b.deinit();
     const norm = try sh1.loadFull(device, "norm.weight", &total_bytes);
     errdefer norm.deinit();
-    const head = if (tp.has_head and (n_layers == c.layers or platform.c.getenv("ERGO_LOAD_HEAD") != null)) try sh1.loadFull(device, "output.weight", &total_bytes) else null;
+    const want_head = (n_layers == c.layers or platform.c.getenv("ERGO_LOAD_HEAD") != null);
+    const use_tp_head_q8 = want_head and tp.on() and platform.c.getenv("ERGO_NO_TP_HEAD") == null;
+    var head: ?mtl.Buffer = null;
+    var head_q8_w: ?mtl.Buffer = null;
+    var head_q8_s: ?mtl.Buffer = null;
+    var head_v0: u32 = 0;
+    var head_v1: u32 = 0;
+    if (use_tp_head_q8) {
+        const half_v: u32 = c.vocab / 2;
+        head_v0 = if (tp.rank == 0) 0 else half_v;
+        head_v1 = if (tp.rank == 0) half_v else c.vocab;
+        const hq = try loadHeadQ8Slice(gpa, device, &sh1, head_v0, head_v1, c.hidden, &total_bytes);
+        head_q8_w = hq.w;
+        head_q8_s = hq.s;
+    } else if (tp.has_head and want_head) {
+        head = try sh1.loadFull(device, "output.weight", &total_bytes);
+    }
     errdefer if (head) |b| b.deinit();
+    errdefer if (head_q8_w) |b| b.deinit();
+    errdefer if (head_q8_s) |b| b.deinit();
 
     const layers = try gpa.alloc(Layer, n_layers);
     var loaded: usize = 0;
@@ -574,6 +777,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
     const el: usize = tp.localExperts();
     const e0: usize = tp.e0;
 
+    const use_q8_attn = (platform.c.getenv("ERGO_NO_Q8_DENSE") == null) and (platform.c.getenv("ERGO_NO_Q8_ATTN") == null);
+    const use_q8_shared = (platform.c.getenv("ERGO_NO_Q8_DENSE") == null) and (platform.c.getenv("ERGO_NO_Q8_SHARED") == null);
+    const cpu_q8_tmp: []u8 = if (use_q8_attn or use_q8_shared) try gpa.alloc(u8, @max(@as(usize, c.shared_inter), (@as(usize, tp.localQ()) + 2 * @as(usize, tp.localKv())) * hd) * h * 2) else &.{};
+    defer if (cpu_q8_tmp.len > 0) gpa.free(cpu_q8_tmp);
     for (0..n_layers) |i| {
         const sname = try std.fmt.bufPrint(&sb, "model-{d:0>5}-of-00065.safetensors", .{i + 2});
         var sh = try ShardHandle.open(gpa, dir, sname, rp_ptr);
@@ -597,9 +804,25 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
         const k_norm = try sh.loadFull(device, k_kn, &total_bytes);
 
         const k_wqkv = try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv.weight", .{i});
-        const wqkv = try loadWqkvSliced(device, &sh, k_wqkv, c, tp, &total_bytes);
+        var wqkv: mtl.Buffer = undefined;
+        var wqkv_s_off: usize = 0;
+        if (use_q8_attn) {
+            const qm = try loadWqkvPackedQ8(device, &sh, k_wqkv, c, tp, cpu_q8_tmp, &total_bytes);
+            wqkv = qm.buf;
+            wqkv_s_off = qm.s_off;
+        } else {
+            wqkv = try loadWqkvSliced(device, &sh, k_wqkv, c, tp, &total_bytes);
+        }
         const k_wo = try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo.weight", .{i});
-        const wo = try loadColSlicedBf16(gpa, device, &sh, k_wo, h, @as(usize, c.heads) * hd, @as(usize, tp.q0) * hd, @as(usize, tp.q1) * hd, &total_bytes);
+        var wo: mtl.Buffer = undefined;
+        var wo_s_off: usize = 0;
+        if (use_q8_attn) {
+            const qm = try loadColSlicedPackedQ8(gpa, device, &sh, k_wo, h, @as(usize, c.heads) * hd, @as(usize, tp.q0) * hd, @as(usize, tp.q1) * hd, cpu_q8_tmp, &total_bytes);
+            wo = qm.buf;
+            wo_s_off = qm.s_off;
+        } else {
+            wo = try loadColSlicedBf16(gpa, device, &sh, k_wo, h, @as(usize, c.heads) * hd, @as(usize, tp.q0) * hd, @as(usize, tp.q1) * hd, &total_bytes);
+        }
 
         const ffn: Ffn = if (c.isDense(i)) blk: {
             const k_up = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up.weight", .{i});
@@ -632,14 +855,29 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
             const exp_norm = try sh.loadSlice(device, k_en, e0 * en_per, el * en_per, &total_bytes);
 
             const shared: ?SharedExpert = if (tp.has_shared) sh_blk: {
-                // shared_up_proj & shared_down_proj are stored [K, N] (same as gate_kernel, corr=0.955!) -> transpose to [N, K]
                 const k_su = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_up_proj", .{i});
-                const su = try loadTransposedBf16(gpa, device, &sh, k_su, h, c.shared_inter, &total_bytes);
+                var su: mtl.Buffer = undefined;
+                var su_s_off: usize = 0;
+                if (use_q8_shared) {
+                    const qm = try loadTransposedPackedQ8(device, &sh, k_su, h, c.shared_inter, cpu_q8_tmp, &total_bytes);
+                    su = qm.buf;
+                    su_s_off = qm.s_off;
+                } else {
+                    su = try loadTransposedBf16(gpa, device, &sh, k_su, h, c.shared_inter, &total_bytes);
+                }
                 const k_sd = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{i});
-                const sd = try loadTransposedBf16(gpa, device, &sh, k_sd, c.shared_inter, h, &total_bytes);
+                var sd: mtl.Buffer = undefined;
+                var sd_s_off: usize = 0;
+                if (use_q8_shared) {
+                    const qm = try loadTransposedPackedQ8(device, &sh, k_sd, c.shared_inter, h, cpu_q8_tmp, &total_bytes);
+                    sd = qm.buf;
+                    sd_s_off = qm.s_off;
+                } else {
+                    sd = try loadTransposedBf16(gpa, device, &sh, k_sd, c.shared_inter, h, &total_bytes);
+                }
                 const k_sn = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_expert_output_norm.scale", .{i});
                 const sn = try sh.loadFull(device, k_sn, &total_bytes);
-                break :sh_blk .{ .up = su, .down = sd, .norm = sn };
+                break :sh_blk .{ .up = su, .up_s_off = su_s_off, .down = sd, .down_s_off = sd_s_off, .norm = sn };
             } else null;
 
             break :blk .{ .moe = .{
@@ -664,7 +902,9 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
             .q_norm = q_norm,
             .k_norm = k_norm,
             .wqkv = wqkv,
+            .wqkv_s_off = wqkv_s_off,
             .wo = wo,
+            .wo_s_off = wo_s_off,
             .ffn = ffn,
         };
         loaded += 1;
@@ -678,6 +918,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
         .embed = embed,
         .norm = norm,
         .head = head,
+        .head_q8_w = head_q8_w,
+        .head_q8_s = head_q8_s,
+        .head_v0 = head_v0,
+        .head_v1 = head_v1,
         .layers = layers,
         .resident_bytes = total_bytes,
     };

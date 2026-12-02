@@ -1,19 +1,20 @@
-# Copy to ergo/pair.conf and fill in. Read by ergo/run_pair.sh on the 512 GB Mac (rank 0).
+# Copy to ergo/pair.conf and fill in, or let ergo/oneshot-ergo.sh generate it automatically.
+# Read by ergo/run_pair.sh on the 512 GB Mac (rank 0).
 
-# ssh address of the 256 GB Mac (rank 1), reachable without a password. A Thunderbolt link address works well.
+# ssh address of the 256 GB Mac (rank 1), reachable without a password. A Thunderbolt link address works best.
 PEER=user@169.254.1.2
 
-# Folders on the 512 GB Mac
+# Folders on the 512 GB Mac (mirror DSPARK to the same path on the 256 GB Mac for TP=2 drafting)
 MODEL="$HOME/models/Amazon-FMR-Ergo"            # huggingface.co/Amazon-FMR/Ergo, all 65 shards
-DSPARK="$HOME/models/Amazon-FMR-Ergo-dspark"    # huggingface.co/Amazon-FMR/Ergo-dspark
+DSPARK="$HOME/models/Amazon-FMR-Ergo-dspark"    # huggingface.co/Amazon-FMR/Ergo-dspark (6 GB)
 
-# libmcdma-fabric.dylib (github.com/ashhart/MCDMA), at this same path on both Macs
-LIB="$HOME/.local/opt/MCDMA/build/rpc/libmcdma-fabric.dylib"
+# libmcdma-fabric.dylib (included in the v2.0-champion prebuilt bundle), at this same path on both Macs
+LIB="$HOME/.local/opt/ergo-pair/libmcdma-fabric.dylib"
 
-# A working folder on the 256 GB Mac (the binary, settings and small files go here; no weights)
+# A working folder on the 256 GB Mac (the binary, settings and small files go here; no 583 GB main weights)
 PEER_DIR=ergo-rank1   # relative to that Mac's home folder, or absolute
 
-# One line per Thunderbolt link between the Macs:
+# One line per Thunderbolt 5 link between the Macs:
 #   rank-0 RDMA device, rank-0 interface, rank-0 address, rank-1 RDMA device, rank-1 interface, rank-1 address
 # `ibv_devices` lists the RDMA devices; `ifconfig enN` gives each interface's 169.254.x.x address.
 LINKS=(
@@ -23,8 +24,12 @@ LINKS=(
   "rdma_en13 en13 169.254.4.1  rdma_en13 en13 169.254.4.2"
 )
 
-# Routed experts kept on the 512 GB Mac (of 256). 176 for short contexts; 180 leaves the 256 GB Mac room for 250K.
-EXPERTS=176
+# Champion Fastest Recipe defaults (with packed Q8 shared + QKV/O freeing 12.5 GiB on Mac B):
+#   174/82 for <= 64K contexts (~383 GiB Mac A / ~191 GiB Mac B)
+#   183/73 for 250K context sweep (~414 GiB Mac A / ~191 GiB Mac B)
+EXPERTS=174
+CHUNK=4096
+DSPARK_Q=4
 
 # Memory guards: a rank is stopped when reclaimable memory falls under these (GiB)
 GUARD_A=45

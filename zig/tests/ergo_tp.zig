@@ -105,7 +105,7 @@ fn loadIdsFile(io: std.Io, path: []const u8) ![]u32 {
     return out.toOwnedSlice(a);
 }
 
-const GenMode = enum { plain, dspark_fixed, dspark_floor, dspark_bayes };
+const GenMode = enum { plain, dspark_fixed, dspark_floor, dspark_bayes, dspark_tree };
 const GenResult = struct {
     ids: []u32,
     ttft_s: f64,
@@ -119,6 +119,8 @@ const GenResult = struct {
     verify_s: f64,
     absorb_s: f64,
 };
+
+var g_route_prune: ergo.forward.RoutePrune = .{};
 
 fn runGen(
     m: *const ergo.Model,
@@ -137,6 +139,7 @@ fn runGen(
     slope_ms: f64,
     reset_kv: bool,
     start_tok: ?u32,
+    ignore_eos: bool,
 ) !GenResult {
     const c = &m.config;
     const use_ds = (mode != .plain) and (drafter != null or m.tp.rank == 1);
@@ -190,9 +193,9 @@ fn runGen(
     if (!use_ds) {
         while (rep.items.len < max_tok) {
             var done = false;
-            for (c.eos[0..c.eos_n]) |e| done = done or (e == ptok);
+            if (!ignore_eos) { for (c.eos[0..c.eos_n]) |e| done = done or (e == ptok); }
             if (done) break;
-            try ergo.forward.run(m, small, cache, &.{ptok}, .{ .head = true });
+            try ergo.forward.run(m, small, cache, &.{ptok}, .{ .head = true, .prune = g_route_prune });
             cache.len += 1;
             ptok = if (m.tp.has_head) small.argmax.slice(u32, 1)[0] else 0;
             if (p_if) |pi| {
@@ -206,21 +209,50 @@ fn runGen(
         }
     } else {
         while (true) {
-            var pkt_s: [12]u32 = @splat(0);
-            var pkt_r: [12]u32 = @splat(0);
+            var pkt_s: [20]u32 = @splat(0);
+            var pkt_r: [20]u32 = @splat(0);
             var drafts: [8]u32 = @splat(0);
             var confs: [8]f32 = @splat(0);
+            var alt = ergo.dspark.Drafter.AltBranch{};
             var kd: usize = 0;
+            var tree_b: u32 = 0;
+            var tree_bstart: u32 = 0;
+            var b_len: usize = 0;
+            const tp_ds = (drafter != null and drafter.?.tp_on);
+            var go_s = [2]u32{ 0, ptok };
+            var go_r = [2]u32{ 0, 0 };
+            var rg_done = false;
+            var rg_mk: usize = 0;
             if (m.tp.rank == 0) {
-                var done = rep.items.len >= max_tok;
-                for (c.eos[0..c.eos_n]) |e| done = done or (e == ptok);
-                if (!done) {
+                rg_done = rep.items.len >= max_tok;
+                if (!ignore_eos) { for (c.eos[0..c.eos_n]) |e| rg_done = rg_done or (e == ptok); }
+                if (!rg_done) {
                     const rem = max_tok - rep.items.len;
-                    const mk = @min(depth_cap, if (rem > 1) rem - 1 else 0);
+                    rg_mk = @min(depth_cap, if (rem > 1) rem - 1 else 0);
+                    if (rg_mk > 0) go_s[0] = 1;
+                }
+            }
+            if (tp_ds) {
+                if (p_if) |pi| {
+                    try pi.swap(std.mem.sliceAsBytes(&go_s), std.mem.sliceAsBytes(&go_r));
+                    if (m.tp.rank == 1) go_s = go_r;
+                }
+                if (go_s[0] != 0) {
+                    const td0 = nowNs();
+                    try drafter.?.draft(go_s[1], cache.len, &drafts, &confs);
+                    if (m.tp.rank == 0) t_dr += since(td0);
+                }
+            }
+            if (m.tp.rank == 0) {
+                if (!rg_done) {
+                    const rem = max_tok - rep.items.len;
+                    const mk = rg_mk;
                     if (mk > 0) {
-                        const td0 = nowNs();
-                        try drafter.?.draft(ptok, cache.len, &drafts, &confs);
-                        t_dr += since(td0);
+                        if (!tp_ds) {
+                            const td0 = nowNs();
+                            try drafter.?.draft(ptok, cache.len, &drafts, &confs);
+                            t_dr += since(td0);
+                        }
                         kd = switch (mode) {
                             .dspark_fixed => mk,
                             .dspark_floor => blk: {
@@ -232,13 +264,28 @@ fn runGen(
                                 }
                                 break :blk k;
                             },
-                            .dspark_bayes => pickBayesDepth(confs[0..mk], mk, base_ms, slope_ms),
+                            .dspark_bayes, .dspark_tree => pickBayesDepth(confs[0..mk], mk, base_ms, slope_ms),
                             .plain => 0,
                         };
+                        if (mode == .dspark_tree) {
+                            alt = drafter.?.lastAlt();
+                            if (alt.slot < 4 and alt.slot < kd and alt.len > 0) {
+                                const max_b = @min(alt.len, @min(ergo.state.window_rows - (1 + kd), if (rem > alt.slot + 1) rem - 1 - alt.slot else 0));
+                                if (max_b > 0 and cache.len + 1 + kd + max_b <= cache.capacity) {
+                                    tree_b = alt.slot;
+                                    tree_bstart = @intCast(1 + kd);
+                                    b_len = max_b;
+                                }
+                            }
+                        }
                     }
-                    pkt_s[0] = @intCast(1 + kd);
-                    pkt_s[1] = ptok;
-                    for (0..kd) |j| pkt_s[2 + j] = drafts[j];
+                    const nv_loc: usize = 1 + kd + b_len;
+                    pkt_s[0] = @intCast(nv_loc);
+                    pkt_s[1] = tree_b;
+                    pkt_s[2] = tree_bstart;
+                    pkt_s[3] = ptok;
+                    for (0..kd) |j| pkt_s[4 + j] = drafts[j];
+                    for (0..b_len) |j| pkt_s[4 + kd + j] = alt.toks[j];
                 }
             }
             if (p_if) |pi| {
@@ -248,43 +295,99 @@ fn runGen(
             const nv: usize = pkt_s[0];
             if (nv == 0) break;
             const tv0 = nowNs();
-            try ergo.forward.run(m, small, cache, pkt_s[1 .. 1 + nv], .{ .head = true, .all_logits = true, .capture_taps = (drafter != null), .tap_shift = 1 });
+            try ergo.forward.run(m, small, cache, pkt_s[3 .. 3 + nv], .{
+                .head = true,
+                .all_logits = true,
+                .capture_taps = (drafter != null),
+                .tap_shift = 1,
+                .tree_b = pkt_s[1],
+                .tree_bstart = pkt_s[2],
+                .prune = g_route_prune,
+            });
             t_vf += since(tv0);
-            var adv_s = [2]u32{ 0, 0 };
-            var adv_r = [2]u32{ 0, 0 };
+            var adv_s = [5]u32{ 0, 0, 0, 0, 0 }; // kept, ptok, dst_off, src_off, copy_cnt
+            var adv_r = [5]u32{ 0, 0, 0, 0, 0 };
             if (m.tp.rank == 0) {
                 const picks = small.argmax.slice(u32, nv);
                 var acc: usize = 0;
                 var ntok: u32 = 0;
+                var b_win = false;
+                var b_acc: usize = 0;
                 while (acc < kd) : (acc += 1) {
                     const pick = picks[acc];
-                    if (pick != drafts[acc]) { ntok = pick; break; }
+                    if (pick != drafts[acc]) {
+                        if (tree_bstart > 0 and acc == tree_b and pick == alt.toks[0]) {
+                            b_win = true;
+                        } else {
+                            ntok = pick;
+                        }
+                        break;
+                    }
                     try rep.append(a, pick);
                     var hit_eos = false;
-                    for (c.eos[0..c.eos_n]) |e| hit_eos = hit_eos or (e == pick);
+                    if (!ignore_eos) { for (c.eos[0..c.eos_n]) |e| hit_eos = hit_eos or (e == pick); }
                     if (hit_eos or rep.items.len >= max_tok) { acc += 1; ntok = pick; break; }
                 }
-                if (acc == kd) {
-                    const bonus = picks[kd];
-                    ntok = bonus;
-                    if (rep.items.len < max_tok) try rep.append(a, bonus);
-                } else if (rep.items.len < max_tok) {
-                    try rep.append(a, ntok);
+                if (b_win) {
+                    try rep.append(a, alt.toks[0]);
+                    b_acc = 1;
+                    var hit_eos = false;
+                    for (c.eos[0..c.eos_n]) |e| hit_eos = hit_eos or (e == alt.toks[0]);
+                    if (hit_eos or rep.items.len >= max_tok) {
+                        ntok = alt.toks[0];
+                    } else {
+                        var j: usize = 0;
+                        while (j < b_len) : (j += 1) {
+                            const pb = picks[tree_bstart + j];
+                            if (j + 1 < b_len and pb == alt.toks[j + 1]) {
+                                try rep.append(a, pb);
+                                b_acc += 1;
+                                for (c.eos[0..c.eos_n]) |e| hit_eos = hit_eos or (e == pb);
+                                if (hit_eos or rep.items.len >= max_tok) { ntok = pb; break; }
+                            } else {
+                                ntok = pb;
+                                if (rep.items.len < max_tok) try rep.append(a, pb);
+                                break;
+                            }
+                        }
+                    }
+                    const kept: usize = tree_b + 1 + b_acc;
+                    adv_s[0] = @intCast(kept);
+                    adv_s[1] = ntok;
+                    adv_s[2] = tree_b + 1;
+                    adv_s[3] = tree_bstart;
+                    adv_s[4] = @intCast(b_acc);
+                    rnds += 1;
+                    drft += kd + b_len;
+                    acc_tot += tree_b + b_acc;
+                } else {
+                    if (acc == kd) {
+                        const bonus = picks[kd];
+                        ntok = bonus;
+                        if (rep.items.len < max_tok) try rep.append(a, bonus);
+                    } else if (rep.items.len < max_tok) {
+                        try rep.append(a, ntok);
+                    }
+                    const kept: usize = @min(1 + kd, acc + 1);
+                    adv_s[0] = @intCast(kept);
+                    adv_s[1] = ntok;
+                    rnds += 1;
+                    drft += kd + b_len;
+                    acc_tot += acc;
                 }
-                const kept: usize = @min(nv, acc + 1);
-                const ta0 = nowNs();
-                try drafter.?.absorb(small.taps, cache.len, kept);
-                t_ab += since(ta0);
                 ptok = ntok;
-                rnds += 1;
-                drft += kd;
-                acc_tot += acc;
-                adv_s[0] = @intCast(kept);
-                adv_s[1] = ptok;
             }
             if (p_if) |pi| {
                 try pi.swap(std.mem.sliceAsBytes(&adv_s), std.mem.sliceAsBytes(&adv_r));
                 if (m.tp.rank == 1) adv_s = adv_r;
+            }
+            if (adv_s[4] > 0) {
+                try ergo.forward.compactTree(m, cache, small, cache.len, adv_s[2], adv_s[3], adv_s[4]);
+            }
+            if (drafter) |d| {
+                const ta0 = nowNs();
+                try d.absorb(small.taps, cache.len, adv_s[0]);
+                if (m.tp.rank == 0) t_ab += since(ta0);
             }
             cache.len += adv_s[0];
             ptok = adv_s[1];
@@ -304,6 +407,255 @@ fn runGen(
         .draft_s = t_dr,
         .verify_s = t_vf,
         .absorb_s = t_ab,
+    };
+}
+
+
+const ConcPolicy = enum { plain, flat8, taper };
+
+/// Keys DFlash2 / DSpark Spec-Width Taper: keeps C1 at full depth=8, tapers smoothly with active concurrency C
+/// so MoE verify width C*(1+k) stays inside the 16-row gpu_spin sweet spot and avoids expert explosion!
+fn specWidthForConc(active_c: usize, policy: ConcPolicy) usize {
+    return switch (policy) {
+        .plain => 0,
+        .flat8 => 8,
+        .taper => if (active_c <= 1) 8 else if (active_c == 2) 4 else 0,
+    };
+}
+
+const ConcResult = struct {
+    total_tok: usize,
+    wall_s: f64,
+    steps: usize,
+    drafted: usize,
+    accepted: usize,
+    draft_s: f64,
+    verify_s: f64,
+    absorb_s: f64,
+    stream_toks: [8][]u32,
+};
+
+fn runConc(
+    m: *const ergo.Model,
+    small: *ergo.state.Scratch,
+    cache: *ergo.state.Cache,
+    drafter: ?*ergo.dspark.Drafter,
+    prompts: []const []const u32,
+    targets: []const usize,
+    arrivals: []const usize,
+    p_if: ?*const tp_mod.Pair,
+    policy: ConcPolicy,
+) !ConcResult {
+    const num_s = prompts.len;
+    std.debug.assert(num_s >= 1 and num_s <= 8 and num_s <= cache.max_slots);
+    var reps: [8]std.ArrayList(u32) = @splat(.empty);
+    var seq_len: [8]usize = @splat(0);
+    var last_tok: [8]u32 = @splat(2);
+    var started: [8]bool = @splat(false);
+    var finished: [8]bool = @splat(false);
+
+    const prefillOne = struct {
+        fn go(
+            mod: *const ergo.Model,
+            sc: *ergo.state.Scratch,
+            ca: *ergo.state.Cache,
+            dr: ?*ergo.dspark.Drafter,
+            pair: ?*const tp_mod.Pair,
+            sid: usize,
+            pids: []const u32,
+            use_dr: bool,
+        ) !u32 {
+            var pos_buf: [80]u32 = undefined;
+            var slot_buf: [80]u32 = undefined;
+            var at: usize = 0;
+            while (at < pids.len) {
+                const n = @min(@as(usize, 64), pids.len - at);
+                for (0..n) |i| {
+                    slot_buf[i] = @intCast(sid);
+                    pos_buf[i] = @intCast(at + i);
+                }
+                const is_last = (at + n == pids.len);
+                try ergo.forward.run(mod, sc, ca, pids[at .. at + n], .{
+                    .head = is_last,
+                    .all_logits = false,
+                    .capture_taps = (use_dr and dr != null),
+                    .tap_shift = 1,
+                    .batch = .{ .slots = slot_buf[0..n], .pos = pos_buf[0..n] },
+                });
+                if (use_dr) if (dr) |d| try d.absorbSlot(sid, sc.taps, 0, at, n);
+                at += n;
+            }
+            var tok_s = [1]u32{ if (mod.tp.has_head) sc.argmax.slice(u32, 1)[0] else 0 };
+            var tok_r = [1]u32{0};
+            if (pair) |pi| {
+                try pi.swap(std.mem.sliceAsBytes(&tok_s), std.mem.sliceAsBytes(&tok_r));
+                if (mod.tp.rank == 1) tok_s = tok_r;
+            }
+            return tok_s[0];
+        }
+    }.go;
+
+    const use_ds = (policy != .plain) and (drafter != null or m.tp.rank == 1);
+    if (drafter) |d| d.non_causal = false;
+
+    for (0..num_s) |sid| {
+        if (arrivals[sid] == 0) {
+            last_tok[sid] = try prefillOne(m, small, cache, drafter, p_if, sid, prompts[sid], use_ds);
+            seq_len[sid] = prompts[sid].len;
+            started[sid] = true;
+            if (m.tp.rank == 0) try reps[sid].append(a, last_tok[sid]);
+        }
+    }
+
+    var steps: usize = 0;
+    var drafted: usize = 0;
+    var accepted: usize = 0;
+    var t_dr: f64 = 0;
+    var t_vf: f64 = 0;
+    var t_ab: f64 = 0;
+    const t0 = nowNs();
+
+    while (true) {
+        for (0..num_s) |sid| {
+            if (!started[sid] and steps >= arrivals[sid]) {
+                last_tok[sid] = try prefillOne(m, small, cache, drafter, p_if, sid, prompts[sid], use_ds);
+                seq_len[sid] = prompts[sid].len;
+                started[sid] = true;
+                if (m.tp.rank == 0) try reps[sid].append(a, last_tok[sid]);
+            }
+        }
+
+        var active_sids: [8]usize = undefined;
+        var active_n: usize = 0;
+        var all_done = true;
+        for (0..num_s) |sid| {
+            if (!finished[sid]) all_done = false;
+            if (started[sid] and !finished[sid]) {
+                active_sids[active_n] = sid;
+                active_n += 1;
+            }
+        }
+        if (all_done or active_n == 0) break;
+
+        var pkt_s: [244]u32 = @splat(0);
+        var pkt_r: [244]u32 = @splat(0);
+        var row_off: [8]usize = @splat(0);
+        var k_per: [8]usize = @splat(0);
+        var drafts_all: [8][8]u32 = @splat(@splat(0));
+
+        if (m.tp.rank == 0) {
+            const cap_k = specWidthForConc(active_n, policy);
+            var nv: usize = 0;
+            for (0..active_n) |ai| {
+                const sid = active_sids[ai];
+                const rem = targets[sid] - reps[sid].items.len;
+                const mk = @min(cap_k, if (rem > 1) rem - 1 else 0);
+                var kd: usize = 0;
+                if (mk > 0 and drafter != null and nv + 1 + mk <= 80) {
+                    var cf: [8]f32 = @splat(0);
+                    const td0 = nowNs();
+                    try drafter.?.draftSlot(sid, last_tok[sid], seq_len[sid], &drafts_all[ai], &cf);
+                    t_dr += since(td0);
+                    kd = if (policy == .flat8) mk else pickBayesDepth(cf[0..mk], mk, 55.0, 8.5);
+                }
+                row_off[ai] = nv;
+                k_per[ai] = kd;
+                pkt_s[1 + nv] = last_tok[sid];
+                pkt_s[81 + nv] = @intCast(sid);
+                pkt_s[161 + nv] = @intCast(seq_len[sid]);
+                nv += 1;
+                for (0..kd) |j| {
+                    pkt_s[1 + nv] = drafts_all[ai][j];
+                    pkt_s[81 + nv] = @intCast(sid);
+                    pkt_s[161 + nv] = @intCast(seq_len[sid] + 1 + j);
+                    nv += 1;
+                }
+            }
+            pkt_s[0] = @intCast(nv);
+        }
+        if (p_if) |pi| {
+            try pi.swap(std.mem.sliceAsBytes(&pkt_s), std.mem.sliceAsBytes(&pkt_r));
+            if (m.tp.rank == 1) pkt_s = pkt_r;
+        }
+        const nv: usize = pkt_s[0];
+        if (nv == 0) break;
+
+        const tv0 = nowNs();
+        try ergo.forward.run(m, small, cache, pkt_s[1 .. 1 + nv], .{
+            .head = true,
+            .all_logits = true,
+            .capture_taps = (use_ds and drafter != null and specWidthForConc(active_n, policy) > 0),
+            .tap_shift = 1,
+            .batch = .{ .slots = pkt_s[81 .. 81 + nv], .pos = pkt_s[161 .. 161 + nv] },
+        });
+        t_vf += since(tv0);
+
+        var adv_s: [24]u32 = @splat(0);
+        var adv_r: [24]u32 = @splat(0);
+        if (m.tp.rank == 0) {
+            const picks = small.argmax.slice(u32, nv);
+            for (0..active_n) |ai| {
+                const sid = active_sids[ai];
+                const r0 = row_off[ai];
+                const kd = k_per[ai];
+                var acc: usize = 0;
+                var ntok: u32 = 0;
+                while (acc < kd) : (acc += 1) {
+                    const pick = picks[r0 + acc];
+                    if (pick != drafts_all[ai][acc]) { ntok = pick; break; }
+                    try reps[sid].append(a, pick);
+                    if (reps[sid].items.len >= targets[sid]) { acc += 1; ntok = pick; break; }
+                }
+                if (acc == kd) {
+                    const bonus = picks[r0 + kd];
+                    ntok = bonus;
+                    if (reps[sid].items.len < targets[sid]) try reps[sid].append(a, bonus);
+                } else if (reps[sid].items.len < targets[sid]) {
+                    try reps[sid].append(a, ntok);
+                }
+                const kept: usize = @min(1 + kd, acc + 1);
+                if (use_ds and drafter != null and specWidthForConc(active_n, policy) > 0) {
+                    const ta0 = nowNs();
+                    try drafter.?.absorbSlot(sid, small.taps, r0, seq_len[sid], kept);
+                    t_ab += since(ta0);
+                }
+                drafted += kd;
+                accepted += acc;
+                adv_s[3 * sid] = @intCast(kept);
+                adv_s[3 * sid + 1] = ntok;
+                adv_s[3 * sid + 2] = if (reps[sid].items.len >= targets[sid]) 1 else 0;
+            }
+        }
+        if (p_if) |pi| {
+            try pi.swap(std.mem.sliceAsBytes(&adv_s), std.mem.sliceAsBytes(&adv_r));
+            if (m.tp.rank == 1) adv_s = adv_r;
+        }
+        for (0..active_n) |ai| {
+            const sid = active_sids[ai];
+            seq_len[sid] += adv_s[3 * sid];
+            last_tok[sid] = adv_s[3 * sid + 1];
+            if (adv_s[3 * sid + 2] != 0) finished[sid] = true;
+        }
+        steps += 1;
+    }
+
+    const wall_s = since(t0);
+    var total_tok: usize = 0;
+    var out_toks: [8][]u32 = @splat(&.{});
+    for (0..num_s) |sid| {
+        if (reps[sid].items.len > 1) total_tok += reps[sid].items.len - 1;
+        out_toks[sid] = try reps[sid].toOwnedSlice(a);
+    }
+    return .{
+        .total_tok = total_tok,
+        .wall_s = wall_s,
+        .steps = steps,
+        .drafted = drafted,
+        .accepted = accepted,
+        .draft_s = t_dr,
+        .verify_s = t_vf,
+        .absorb_s = t_ab,
+        .stream_toks = out_toks,
     };
 }
 
@@ -366,7 +718,8 @@ pub fn main(init: std.process.Init) !void {
     defer if (drafter) |d| d.deinit();
     const tap_shift: u32 = @intCast(envU64("ERGO_DSPARK_TAP_SHIFT", 1));
     const ds_noncausal: bool = envU64("ERGO_DSPARK_NONCAUSAL", 0) != 0;
-    if (dspark_dir) |ddir| if (m.tp.rank == 0) {
+    const want_tp_ds = two and (m.weights.head_q8_w != null) and (platform.c.getenv("ERGO_NO_TP_DSPARK") == null);
+    if (dspark_dir) |ddir| if (m.tp.rank == 0 or want_tp_ds) {
         drafter = try ergo.dspark.Drafter.init(a, io, m, ddir);
         drafter.?.non_causal = ds_noncausal;
     };
@@ -385,14 +738,16 @@ pub fn main(init: std.process.Init) !void {
     if (prompt.items.len == 0) return error.EmptyPrompt;
 
     const max_gen: usize = if (m.weights.layers.len < c.layers) 0 else @intCast(envU64("ERGO_MAX", 64));
-    const chunk: usize = @intCast(@max(1, @min(envU64("ERGO_CHUNK", ergo.state.prompt_rows), ergo.state.prompt_rows)));
+    const chunk: usize = @intCast(@max(1, @min(envU64("ERGO_CHUNK", 1024), ergo.state.prompt_rows)));
     const context: usize = @max(@as(usize, @intCast(envU64("ERGO_CONTEXT", 8192))), prompt.items.len + max_gen + 16);
 
-    var small = try ergo.state.Scratch.init(m.device, c, m.tp, ergo.state.window_rows);
+    const conc_mode = platform.c.getenv("ERGO_CONC_BENCH") != null;
+    const max_slots: usize = if (conc_mode) @intCast(@max(1, @min(envU64("ERGO_CONC_SLOTS", 8), 16))) else 1;
+    var small = try ergo.state.Scratch.init(m.device, c, m.tp, if (conc_mode) 80 else ergo.state.window_rows);
     defer small.deinit();
     var big = try ergo.state.Scratch.init(m.device, c, m.tp, chunk);
     defer big.deinit();
-    var cache = try ergo.state.Cache.init(a, m.device, c, m.tp, m.weights.layers.len, context);
+    var cache = try ergo.state.Cache.initSlots(a, m.device, c, m.tp, m.weights.layers.len, context, chunk, max_slots);
     defer cache.deinit();
 
     // Connect 2-Mac MCDMA pair if enabled
@@ -400,7 +755,7 @@ pub fn main(init: std.process.Init) !void {
     defer if (mc) |p| p.deinit();
     var pair_iface: tp_mod.Pair = undefined;
     if (two) {
-        const slot_bytes = chunk * @as(usize, c.hidden) * 4;
+        const slot_bytes = @min(chunk, 1024) * @as(usize, c.hidden) * 4;
         mc = try mcdma.McdmaPair.init(a, io, m.device, settings_path.?, m.tp.rank, slot_bytes);
         pair_iface = mc.?.pair();
         m.pair = &pair_iface;
@@ -438,14 +793,30 @@ pub fn main(init: std.process.Init) !void {
             const t0 = nowNs();
             try d.absorb(small.taps, 0, 8);
             const t_abs = since(t0) * 1e3;
-            std.debug.print("ergo dspark bench: absorb 8 rows = {d:.2} ms\n", .{t_abs});
-            if (m.weights.head != null) {
-                var dt: [8]u32 = undefined;
-                var cf: [8]f32 = undefined;
-                for (0..5) |rep| {
+            if (m.tp.rank == 0) std.debug.print("ergo dspark bench: absorb 8 rows = {d:.2} ms\n", .{t_abs});
+            var dummy_head: ?mtl.Buffer = null;
+            defer if (dummy_head) |b| b.deinit();
+            if (m.weights.head == null and m.weights.head_q8_w == null) {
+                dummy_head = try m.device.buffer(@as(usize, c.vocab) * c.hidden * 2, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+                @memset(dummy_head.?.contents()[0 .. @as(usize, c.vocab) * c.hidden * 2], 0);
+                @constCast(&m.weights).head = dummy_head;
+            }
+            // Test at short ctx (8) and wrapped 35K ctx (35000 > 32768 window)!
+            var dt: [8]u32 = undefined;
+            var cf: [8]f32 = undefined;
+            for ([_]usize{ 8, 35000 }) |apos| {
+                if (apos > 8) {
+                    var filled_d: usize = 8;
+                    while (filled_d < apos) {
+                        const step_n = @min(@as(usize, 512), apos - filled_d);
+                        try d.absorb(small.taps, filled_d, step_n);
+                        filled_d += step_n;
+                    }
+                }
+                for (0..4) |rep| {
                     const td = nowNs();
-                    try d.draft(2, 8, &dt, &cf);
-                    std.debug.print("ergo dspark bench[{d}]: 8-tok draft = {d:.2} ms, toks={any}, conf=[{d:.2},{d:.2},{d:.2},{d:.2}]\n", .{ rep, since(td) * 1e3, dt, cf[0], cf[1], cf[2], cf[3] });
+                    try d.draft(2, apos, &dt, &cf);
+                    if (m.tp.rank == 0) std.debug.print("ergo dspark bench[ctx={d} rep={d}]: 8-tok draft = {d:.2} ms, toks={any}, conf=[{d:.2},{d:.2},{d:.2},{d:.2}]\n", .{ apos, rep, since(td) * 1e3, dt, cf[0], cf[1], cf[2], cf[3] });
                 }
             }
         }
@@ -477,6 +848,52 @@ pub fn main(init: std.process.Init) !void {
 
 
 
+    // Mode A0: ERGO_PRUNE_SWEEP=1 -> benchmark Stock k=8 + Dynamic Router Tail Pruning configs in ONE 64L load!
+    if (platform.c.getenv("ERGO_PRUNE_SWEEP") != null and max_gen > 0) {
+        const p_ptr: ?*const tp_mod.Pair = if (two) &pair_iface else null;
+        const base_dir = std.fs.path.dirname(prompt_file) orelse ".";
+        const cases = [_]struct { name: []const u8, file: []const u8 }{
+            .{ .name = "code_nothink(rust)", .file = "code_nothink.ids" },
+            .{ .name = "code_chat(think)", .file = "code_chat.ids" },
+            .{ .name = "prose_chat(essay)", .file = "prose_chat.ids" },
+        };
+        const cfgs = [_]struct { label: []const u8, p: ergo.forward.RoutePrune, base_ms: f64, slope_ms: f64 }{
+            .{ .label = "STOCK_K8", .p = .{ .min_k = 8, .max_k = 8, .tau = 0.0, .cum_p = 1.0 }, .base_ms = 48.0, .slope_ms = 7.0 },
+            .{ .label = "PRUNE_5_7(t0.65,p0.82)", .p = .{ .min_k = 5, .max_k = 7, .tau = 0.65, .cum_p = 0.82 }, .base_ms = 40.0, .slope_ms = 5.5 },
+            .{ .label = "PRUNE_4_6(t0.60,p0.78)", .p = .{ .min_k = 4, .max_k = 6, .tau = 0.60, .cum_p = 0.78 }, .base_ms = 35.0, .slope_ms = 4.8 },
+            .{ .label = "PRUNE_K5", .p = .{ .min_k = 5, .max_k = 5, .tau = 0.0, .cum_p = 1.0 }, .base_ms = 36.0, .slope_ms = 5.0 },
+        };
+        const w_ids = [_]u32{ 2, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700 };
+        g_route_prune = .{};
+        _ = try runGen(m, &small, &big, &cache, drafter, &w_ids, chunk, p_ptr, .plain, 2, 8, 0.5, 48.0, 7.0, true, null, false);
+        if (m.tp.rank == 0) std.debug.print("[PRUNE_SWEEP] Warmup complete\n", .{});
+        for (cases) |cs| {
+            const fpath = try std.fmt.allocPrint(a, "{s}/{s}", .{ base_dir, cs.file });
+            const pids = try loadIdsFile(io, fpath);
+            defer a.free(pids);
+            for (cfgs) |cf| {
+                g_route_prune = cf.p;
+                const r_pl = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .plain, max_gen, 8, 0.5, cf.base_ms, cf.slope_ms, true, null, false);
+                if (m.tp.rank == 0) {
+                    printGenResult(try std.fmt.allocPrint(a, "{s} {s} PLAIN", .{ cs.name, cf.label }), r_pl, false);
+                }
+                if (dspark_dir != null) {
+                    const r_by = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_bayes, max_gen, 8, 0.5, cf.base_ms, cf.slope_ms, true, null, false);
+                    if (m.tp.rank == 0) {
+                        printGenResult(try std.fmt.allocPrint(a, "{s} {s} DSPARK", .{ cs.name, cf.label }), r_by, true);
+                        if (tokenizer == null) tokenizer = tok.loadTokenizer(io, a, try std.fmt.allocPrint(a, "{s}/tokenizer.json", .{model_dir})) catch null;
+                        if (tokenizer) |*t| {
+                            const dec = t.decode(a, r_by.ids[0..@min(r_by.ids.len, 96)], false) catch "";
+                            std.debug.print("  sample({s} {s}): {s}\n", .{ cs.name, cf.label, dec });
+                        }
+                    }
+                }
+            }
+        }
+        g_route_prune = .{};
+        return;
+    }
+
     // Mode A: ERGO_BENCH_PACK=1 -> full decode/prose/code/reasoning/TTFT benchmark in ONE load!
     if (platform.c.getenv("ERGO_BENCH_PACK") != null and max_gen > 0) {
         const p_ptr: ?*const tp_mod.Pair = if (two) &pair_iface else null;
@@ -487,14 +904,14 @@ pub fn main(init: std.process.Init) !void {
             .{ .name = "prose_chat(essay)", .file = "prose_chat.ids" },
         };
         const w_ids = [_]u32{ 2, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700 };
-        _ = try runGen(m, &small, &big, &cache, drafter, &w_ids, chunk, p_ptr, .plain, 2, 8, 0.5, 62.0, 9.7, true, null);
+        _ = try runGen(m, &small, &big, &cache, drafter, &w_ids, chunk, p_ptr, .plain, 2, 8, 0.5, 62.0, 9.7, true, null, false);
         if (m.tp.rank == 0) std.debug.print("[BENCH] Warmup complete (cold JIT excluded from all TTFT below)\n", .{});
 
         for (cases) |cs| {
             const fpath = try std.fmt.allocPrint(a, "{s}/{s}", .{ base_dir, cs.file });
             const pids = try loadIdsFile(io, fpath);
             defer a.free(pids);
-            const r_pl = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .plain, max_gen, 8, 0.5, 62.0, 9.7, true, null);
+            const r_pl = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .plain, max_gen, 8, 0.5, 62.0, 9.7, true, null, false);
             if (m.tp.rank == 0) {
                 printGenResult(try std.fmt.allocPrint(a, "{s} PLAIN", .{cs.name}), r_pl, false);
                 if (tokenizer == null) tokenizer = tok.loadTokenizer(io, a, try std.fmt.allocPrint(a, "{s}/tokenizer.json", .{model_dir})) catch null;
@@ -504,12 +921,93 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
             if (dspark_dir != null) {
-                const r_by = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_bayes, max_gen, 8, 0.5, 62.0, 9.7, true, null);
-                if (m.tp.rank == 0) printGenResult(try std.fmt.allocPrint(a, "{s} DSPARK_BAYES", .{cs.name}), r_by, true);
-                const r_fl = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_floor, max_gen, 8, 0.5, 62.0, 9.7, true, null);
+                const r_by = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_bayes, max_gen, 8, 0.5, 52.0, 7.5, true, null, false);
+                if (m.tp.rank == 0) {
+                    printGenResult(try std.fmt.allocPrint(a, "{s} DSPARK_BAYES", .{cs.name}), r_by, true);
+                    std.debug.print("  parity({s} BAYES vs PLAIN): {s}\n", .{ cs.name, if (std.mem.eql(u32, r_pl.ids, r_by.ids)) "100% BIT-IDENTICAL" else "MISMATCH" });
+                }
+                const r_fl = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_floor, max_gen, 8, 0.5, 52.0, 7.5, true, null, false);
                 if (m.tp.rank == 0) printGenResult(try std.fmt.allocPrint(a, "{s} DSPARK_FL0.5", .{cs.name}), r_fl, true);
-                const r_f6 = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_bayes, max_gen, 8, 0.5, 62.0, 7.5, true, null);
-                if (m.tp.rank == 0) printGenResult(try std.fmt.allocPrint(a, "{s} DSPARK_BAYES_AGG", .{cs.name}), r_f6, true);
+                const r_ag = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_bayes, max_gen, 8, 0.5, 55.0, 6.5, true, null, false);
+                if (m.tp.rank == 0) {
+                    printGenResult(try std.fmt.allocPrint(a, "{s} DSPARK_BAYES_AGG", .{cs.name}), r_ag, true);
+                    std.debug.print("  parity({s} BAYES_AGG vs PLAIN): {s}\n", .{ cs.name, if (std.mem.eql(u32, r_pl.ids, r_ag.ids)) "100% BIT-IDENTICAL" else "MISMATCH" });
+                }
+            }
+        }
+        return;
+    }
+
+
+    // Mode C: ERGO_CONC_BENCH=1 -> Keys-Concurrency-Patch (stable KV slots + ragged batching + condense correctness) + DFlash2 Spec-Width Taper (C=1,2,4,8)!
+    if (conc_mode and max_gen > 0) {
+        const p_ptr: ?*const tp_mod.Pair = if (two) &pair_iface else null;
+        const base_dir = std.fs.path.dirname(prompt_file) orelse ".";
+        const p_rust = try loadIdsFile(io, try std.fmt.allocPrint(a, "{s}/code_nothink.ids", .{base_dir}));
+        const p_cot = try loadIdsFile(io, try std.fmt.allocPrint(a, "{s}/code_chat.ids", .{base_dir}));
+        const p_prose = try loadIdsFile(io, try std.fmt.allocPrint(a, "{s}/prose_chat.ids", .{base_dir}));
+        defer a.free(p_rust);
+        defer a.free(p_cot);
+        defer a.free(p_prose);
+
+        // Warmup
+        const w_ids = [_]u32{ 2, 100, 200, 300, 400, 500, 600, 700 };
+        _ = try runConc(m, &small, &cache, drafter, &.{&w_ids}, &.{4}, &.{0}, p_ptr, .plain);
+
+        // 1. Staggered-arrival + batch-condense byte-identical correctness test (port of Keys-Concurrency-Patch correctness_test.py!)
+        const ref_c1 = try runConc(m, &small, &cache, drafter, &.{p_rust}, &.{96}, &.{0}, p_ptr, .taper);
+        const stag_p = [_][]const u32{ p_cot, p_rust, p_prose, p_cot };
+        const stag_t = [_]usize{ 24, 96, 48, 64 };
+        const stag_a = [_]usize{ 0, 0, 3, 6 };
+        const stag_res = try runConc(m, &small, &cache, drafter, &stag_p, &stag_t, &stag_a, p_ptr, .taper);
+        if (m.tp.rank == 0) {
+            const match = std.mem.eql(u32, ref_c1.stream_toks[0], stag_res.stream_toks[1]);
+            var first_diff: usize = 0;
+            const lim = @min(ref_c1.stream_toks[0].len, stag_res.stream_toks[1].len);
+            while (first_diff < lim and ref_c1.stream_toks[0][first_diff] == stag_res.stream_toks[1][first_diff]) : (first_diff += 1) {}
+            const agg = @as(f64, @floatFromInt(stag_res.total_tok)) / @max(stag_res.wall_s, 1e-6);
+            const acc_pct: f64 = if (stag_res.drafted > 0) 100.0 * @as(f64, @floatFromInt(stag_res.accepted)) / @as(f64, @floatFromInt(stag_res.drafted)) else 0;
+            std.debug.print("[CONC-CORRECTNESS] Staggered C=4 (condense + mid-flight arrivals) canary vs C=1: {s} (matched={d}/{d}) | agg={d:.2} tok/s | acc={d:.1}%\n", .{
+                if (match) "100% BYTE-IDENTICAL" else "DIFF", first_diff, ref_c1.stream_toks[0].len, agg, acc_pct,
+            });
+        }
+
+        // 2. Full C=1, 2, 4, 8 sweep: PLAIN vs FLAT_K8 vs TAPER (Keys DFlash2 spec-width taper!)
+        const conc_levels = [_]usize{ 1, 2, 4, 8 };
+        const pool = [_][]const u32{ p_rust, p_cot, p_prose, p_rust, p_cot, p_prose, p_rust, p_cot };
+        for (conc_levels) |cl| {
+            if (cl > cache.max_slots) break;
+            var ps: [8][]const u32 = undefined;
+            var ts: [8]usize = undefined;
+            var ar: [8]usize = @splat(0);
+            for (0..cl) |i| { ps[i] = pool[i]; ts[i] = max_gen; }
+
+            const r_pl = try runConc(m, &small, &cache, drafter, ps[0..cl], ts[0..cl], ar[0..cl], p_ptr, .plain);
+            if (m.tp.rank == 0) {
+                const agg = @as(f64, @floatFromInt(r_pl.total_tok)) / @max(r_pl.wall_s, 1e-6);
+                std.debug.print("[CONC C={d} PLAIN]  agg={d:6.2} tok/s ({d:5.2}/req) | {d} tok in {d:.2}s ({d} steps, {d:.1}ms/step)\n", .{
+                    cl, agg, agg / @as(f64, @floatFromInt(cl)), r_pl.total_tok, r_pl.wall_s, r_pl.steps, 1e3 * r_pl.wall_s / @as(f64, @floatFromInt(@max(r_pl.steps, 1))),
+                });
+            }
+            if (dspark_dir != null) {
+                const r_fl = try runConc(m, &small, &cache, drafter, ps[0..cl], ts[0..cl], ar[0..cl], p_ptr, .flat8);
+                if (m.tp.rank == 0) {
+                    const agg = @as(f64, @floatFromInt(r_fl.total_tok)) / @max(r_fl.wall_s, 1e-6);
+                    const pct: f64 = if (r_fl.drafted > 0) 100.0 * @as(f64, @floatFromInt(r_fl.accepted)) / @as(f64, @floatFromInt(r_fl.drafted)) else 0;
+                    const sf: f64 = @floatFromInt(@max(r_fl.steps, 1));
+                    std.debug.print("[CONC C={d} FLAT8]  agg={d:6.2} tok/s ({d:5.2}/req) | acc={d:4.1}% | dr={d:.1}ms vf={d:.1}ms ab={d:.1}ms\n", .{
+                        cl, agg, agg / @as(f64, @floatFromInt(cl)), pct, 1e3 * r_fl.draft_s / sf, 1e3 * r_fl.verify_s / sf, 1e3 * r_fl.absorb_s / sf,
+                    });
+                }
+                const r_tp = try runConc(m, &small, &cache, drafter, ps[0..cl], ts[0..cl], ar[0..cl], p_ptr, .taper);
+                if (m.tp.rank == 0) {
+                    const agg = @as(f64, @floatFromInt(r_tp.total_tok)) / @max(r_tp.wall_s, 1e-6);
+                    const pct: f64 = if (r_tp.drafted > 0) 100.0 * @as(f64, @floatFromInt(r_tp.accepted)) / @as(f64, @floatFromInt(r_tp.drafted)) else 0;
+                    const sf: f64 = @floatFromInt(@max(r_tp.steps, 1));
+                    std.debug.print("[CONC C={d} TAPER]  agg={d:6.2} tok/s ({d:5.2}/req) | acc={d:4.1}% | dr={d:.1}ms vf={d:.1}ms ab={d:.1}ms\n", .{
+                        cl, agg, agg / @as(f64, @floatFromInt(cl)), pct, 1e3 * r_tp.draft_s / sf, 1e3 * r_tp.verify_s / sf, 1e3 * r_tp.absorb_s / sf,
+                    });
+                }
             }
         }
         return;
@@ -525,7 +1023,7 @@ pub fn main(init: std.process.Init) !void {
         const dec_n: usize = @intCast(envU64("ERGO_SWEEP_DEC", 64));
 
         const w_ids = [_]u32{ 2, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700 };
-        _ = try runGen(m, &small, &big, &cache, drafter, &w_ids, chunk, p_ptr, .plain, 2, 8, 0.5, 62.0, 9.7, true, null);
+        _ = try runGen(m, &small, &big, &cache, drafter, &w_ids, chunk, p_ptr, .plain, 2, 8, 0.5, 62.0, 9.7, true, null, false);
         cache.len = 0;
         if (drafter) |d| { d.reset(); d.non_causal = false; }
 
@@ -567,19 +1065,19 @@ pub fn main(init: std.process.Init) !void {
             const seg_tok = filled - seg_start_tok;
             const local_tps = @as(f64, @floatFromInt(@min(chunk, seg_tok))) / @max(last_chunk_s, 1e-6);
 
-            const r_pl = try runGen(m, &small, &big, &cache, drafter, &.{}, chunk, p_ptr, .plain, dec_n, 8, 0.5, 62.0, 9.7, false, last_tok);
+            const r_pl = try runGen(m, &small, &big, &cache, drafter, &.{}, chunk, p_ptr, .plain, dec_n, 8, 0.5, 62.0, 9.7, false, last_tok, true);
             cache.len = filled;
 
             if (dspark_dir != null) {
-                const r_ds = try runGen(m, &small, &big, &cache, drafter, &.{}, chunk, p_ptr, .dspark_bayes, dec_n, 8, 0.5, 62.0, 9.7, false, last_tok);
+                const r_ds = try runGen(m, &small, &big, &cache, drafter, &.{}, chunk, p_ptr, .dspark_bayes, dec_n, 8, 0.5, 55.0, 8.5, false, last_tok, true);
                 cache.len = filled;
                 if (m.tp.rank == 0) {
                     const pl_tps = @as(f64, @floatFromInt(r_pl.decode_tok)) / @max(r_pl.decode_s, 1e-6);
                     const ds_tps = @as(f64, @floatFromInt(r_ds.decode_tok)) / @max(r_ds.decode_s, 1e-6);
                     const rf: f64 = @floatFromInt(@max(r_ds.rounds, 1));
                     const pct: f64 = if (r_ds.drafted > 0) 100.0 * @as(f64, @floatFromInt(r_ds.accepted)) / @as(f64, @floatFromInt(r_ds.drafted)) else 0;
-                    std.debug.print("[SWEEP ctx={d:6}] TTFT={d:6.2}s | avg_pre={d:6.1} tok/s | local_chunk={d:6.1} tok/s | plain={d:5.2} tok/s | dspark_bayes={d:5.2} tok/s (acc {d:.1}%, {d:.2} tok/rnd)\n", .{
-                        tgt, cum_pre_s, @as(f64, @floatFromInt(filled)) / cum_pre_s, local_tps, pl_tps, ds_tps, pct, @as(f64, @floatFromInt(r_ds.decode_tok)) / rf,
+                    std.debug.print("[SWEEP ctx={d:6}] TTFT={d:6.2}s | avg_pre={d:6.1} tok/s | local_chunk={d:6.1} tok/s | plain={d:5.2} tok/s | dspark_bayes={d:5.2} tok/s (acc {d:.1}%, {d:.2} tok/rnd | dr={d:.1}ms vf={d:.1}ms ab={d:.1}ms)\n", .{
+                        tgt, cum_pre_s, @as(f64, @floatFromInt(filled)) / cum_pre_s, local_tps, pl_tps, ds_tps, pct, @as(f64, @floatFromInt(r_ds.decode_tok)) / rf, 1e3 * r_ds.draft_s / rf, 1e3 * r_ds.verify_s / rf, 1e3 * r_ds.absorb_s / rf,
                     });
                 }
             } else if (m.tp.rank == 0) {
@@ -951,13 +1449,33 @@ pub fn main(init: std.process.Init) !void {
             var confs: [8]f32 = @splat(0);
             var k_draft: usize = 0;
 
+            const tp_ds_m = (drafter != null and drafter.?.tp_on);
+            var mgo_s = [2]u32{ 0, pending_tok };
+            var mgo_r = [2]u32{ 0, 0 };
+            var m_done = false;
             if (m.tp.rank == 0) {
-                var done = reply.items.len >= max_gen;
-                for (c.eos[0..c.eos_n]) |e| done = done or (e == pending_tok);
-                if (!done) {
+                m_done = reply.items.len >= max_gen;
+                for (c.eos[0..c.eos_n]) |e| m_done = m_done or (e == pending_tok);
+                if (!m_done) mgo_s[0] = 1;
+            }
+            if (tp_ds_m) {
+                if (two) {
+                    try pair_iface.swap(std.mem.sliceAsBytes(&mgo_s), std.mem.sliceAsBytes(&mgo_r));
+                    if (m.tp.rank == 1) mgo_s = mgo_r;
+                }
+                if (mgo_s[0] != 0) {
                     const td0 = nowNs();
-                    try drafter.?.draft(pending_tok, cache.len, &drafts, &confs);
-                    total_draft_s += since(td0);
+                    try drafter.?.draft(mgo_s[1], cache.len, &drafts, &confs);
+                    if (m.tp.rank == 0) total_draft_s += since(td0);
+                }
+            }
+            if (m.tp.rank == 0) {
+                if (!m_done) {
+                    if (!tp_ds_m) {
+                        const td0 = nowNs();
+                        try drafter.?.draft(pending_tok, cache.len, &drafts, &confs);
+                        total_draft_s += since(td0);
+                    }
                     const rem = max_gen - reply.items.len;
                     const max_k = @min(depth_cap, if (rem > 1) rem - 1 else 0);
                     if (conf_floor) |fl| {
@@ -991,11 +1509,11 @@ pub fn main(init: std.process.Init) !void {
             var advance_send = [2]u32{ 0, 0 };
             var advance_recv = [2]u32{ 0, 0 };
             if (m.tp.rank == 0) {
-                const all_log = small.logits.slice(f32, n_ver * c.vocab);
+                const picks_m = small.argmax.slice(u32, n_ver);
                 var acc: usize = 0;
                 var next_tok: u32 = 0;
                 while (acc < k_draft) : (acc += 1) {
-                    const pick = argmaxF32(all_log[acc * c.vocab ..][0..c.vocab]);
+                    const pick = picks_m[acc];
                     if (pick != drafts[acc]) {
                         next_tok = pick;
                         break;
@@ -1010,16 +1528,13 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
                 if (acc == k_draft) {
-                    const bonus = argmaxF32(all_log[k_draft * c.vocab ..][0..c.vocab]);
+                    const bonus = picks_m[k_draft];
                     next_tok = bonus;
                     if (reply.items.len < max_gen) try reply.append(a, bonus);
                 } else if (reply.items.len < max_gen) {
                     try reply.append(a, next_tok);
                 }
                 const kept: usize = @min(n_ver, acc + 1);
-                const ta0 = nowNs();
-                try drafter.?.absorb(small.taps, cache.len, kept);
-                total_absorb_s += since(ta0);
                 pending_tok = next_tok;
                 total_rounds += 1;
                 total_drafted += k_draft;
@@ -1030,6 +1545,11 @@ pub fn main(init: std.process.Init) !void {
             if (two) {
                 try pair_iface.swap(std.mem.sliceAsBytes(&advance_send), std.mem.sliceAsBytes(&advance_recv));
                 if (m.tp.rank == 1) advance_send = advance_recv;
+            }
+            if (drafter) |d| {
+                const ta0 = nowNs();
+                try d.absorb(small.taps, cache.len, advance_send[0]);
+                if (m.tp.rank == 0) total_absorb_s += since(ta0);
             }
             cache.len += advance_send[0];
             pending_tok = advance_send[1];
@@ -1061,3 +1581,5 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 }
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;

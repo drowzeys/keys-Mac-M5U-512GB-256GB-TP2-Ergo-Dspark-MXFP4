@@ -46,6 +46,10 @@ pub const Kernel = enum(usize) {
     mxfp4_down_r4,
     mxfp4_down_r8,
     mxfp4_down_mma,
+    mxfp4_up_v1,
+    mxfp4_down_v1,
+    mxfp4_up_vm,
+    mxfp4_down_vm,
     expert_rms,
     shared_rms,
     moe_partial_f32,
@@ -58,6 +62,20 @@ pub const Kernel = enum(usize) {
     pair_gate_norm_ev_bf16,
     pair_bcast_embed_ev,
     argmax_f32,
+    kv_copy_rows,
+    tap_copy_rows,
+    qk_rope_batch,
+    gqa_batch,
+    bf16_to_q8_row,
+    moe_partial_q8_row,
+    pair_gate_norm_ev_q8,
+    q8_mv_f32,
+    q8_mv_bf16,
+    q8_mv_relu2,
+    q8_mma_bf16,
+    q8_mma_relu2,
+    q8_mma_f32,
+    argmax_val_f32,
 };
 
 const kernel_names = [_][:0]const u8{
@@ -98,6 +116,10 @@ const kernel_names = [_][:0]const u8{
     "ergo_mxfp4_down_r4",
     "ergo_mxfp4_down_r8",
     "ergo_mxfp4_down_mma",
+    "ergo_mxfp4_up_v1",
+    "ergo_mxfp4_down_v1",
+    "ergo_mxfp4_up_vm",
+    "ergo_mxfp4_down_vm",
     "ergo_expert_rms",
     "ergo_shared_rms",
     "ergo_moe_partial_f32",
@@ -110,6 +132,20 @@ const kernel_names = [_][:0]const u8{
     "ergo_pair_gate_norm_ev_bf16",
     "ergo_pair_bcast_embed_ev",
     "ergo_argmax_f32",
+    "ergo_kv_copy_rows",
+    "ergo_tap_copy_rows",
+    "ergo_qk_rope_batch",
+    "ergo_gqa_batch",
+    "ergo_bf16_to_q8_row",
+    "ergo_moe_partial_q8_row",
+    "ergo_pair_gate_norm_ev_q8",
+    "ergo_q8_mv_f32",
+    "ergo_q8_mv_bf16",
+    "ergo_q8_mv_relu2",
+    "ergo_q8_mma_bf16",
+    "ergo_q8_mma_relu2",
+    "ergo_q8_mma_f32",
+    "ergo_argmax_val_f32",
 };
 
 pub const LoadOptions = struct {
@@ -129,10 +165,16 @@ pub const Model = struct {
     tap_pipe: mtl.Pipeline,
     xp_up: mtl.Pipeline,
     xp_down: mtl.Pipeline,
+    xp_up128: mtl.Pipeline,
+    xp_down128: mtl.Pipeline,
+    xp_up32: mtl.Pipeline,
+    xp_down32: mtl.Pipeline,
+    warmed: bool = false,
     gemm: mtl.Pipeline,
     relu2: mtl.Pipeline,
     attn: [2][2]mtl.Pipeline, // [query rows % 64 == 0][keys % 32 == 0]
     vattn: mtl.Pipeline,
+    ring_vattn: mtl.Pipeline,
     vattn_min: usize,
     new_mm: bool,
     inv_freq: [64]f64,
@@ -172,6 +214,10 @@ pub const Model = struct {
         defer xp_lib.deinit();
         const xp_up = try mtl.Pipeline.init(device, xp_lib, "ergo_xp_up_mm", false);
         const xp_down = try mtl.Pipeline.init(device, xp_lib, "ergo_xp_down_mm", false);
+        const xp_up128 = try mtl.Pipeline.init(device, xp_lib, "ergo_xp_up_mm128", false);
+        const xp_down128 = try mtl.Pipeline.init(device, xp_lib, "ergo_xp_down_mm128", false);
+        const xp_up32 = try mtl.Pipeline.init(device, xp_lib, "ergo_xp_up_mm32", false);
+        const xp_down32 = try mtl.Pipeline.init(device, xp_lib, "ergo_xp_down_mm32", false);
         const gm_src = try frags.source(device, gpa, ks.ergo_gemm);
         defer gpa.free(gm_src);
         const gm_lib = try mtl.Library.fromSource(device, gm_src, mtl.CompileOptions.mlx());
@@ -189,6 +235,7 @@ pub const Model = struct {
             attn[aq][ak] = try mtl.Pipeline.init(device, at_lib, nm, false);
         };
         const vattn = try mtl.Pipeline.init(device, at_lib, "ergo_verify_attn", false);
+        const ring_vattn = try mtl.Pipeline.init(device, at_lib, "ergo_ring_vattn", false);
         var weights = try wts.load(gpa, io, device, dir, &c, tp, opt.layers);
         errdefer weights.deinit();
 
@@ -210,10 +257,15 @@ pub const Model = struct {
             .tap_pipe = tap_pipe,
             .xp_up = xp_up,
             .xp_down = xp_down,
+            .xp_up128 = xp_up128,
+            .xp_down128 = xp_down128,
+            .xp_up32 = xp_up32,
+            .xp_down32 = xp_down32,
             .gemm = gemm,
             .relu2 = relu2,
             .attn = attn,
             .vattn = vattn,
+            .ring_vattn = ring_vattn,
             .vattn_min = if (platform.c.getenv("ERGO_VATTN_MIN")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4096) else 4096,
             .new_mm = device.tensorUnits() and platform.c.getenv("ERGO_OLD_MM") == null,
             .inv_freq = inv_freq,

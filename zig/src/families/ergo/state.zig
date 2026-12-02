@@ -4,7 +4,7 @@ const mtl = @import("metal");
 const cfg = @import("config.zig");
 
 pub const window_rows: usize = 16;
-pub const prompt_rows: usize = 1024;
+pub const prompt_rows: usize = 4096;
 pub const max_splits: usize = 64;
 
 pub const Scratch = struct {
@@ -35,7 +35,10 @@ pub const Scratch = struct {
     logits: mtl.Buffer,      // f32 [vocab] (last row logits, or all rows if rows <= window_rows)
     logits_rows: usize,
     argmax: mtl.Buffer,      // u32 [lrows]
-    taps: mtl.Buffer,        // bf16 [5, rows, hidden] for DSpark target taps
+    argmax_val: mtl.Buffer,  // f32 [lrows]
+    taps: mtl.Buffer,
+    row_slot: mtl.Buffer,    // u32 [rows] for ragged batching
+    row_pos: mtl.Buffer,     // u32 [rows] for ragged batching        // bf16 [5, rows, hidden] for DSpark target taps
 
     pub fn init(device: mtl.Device, c: *const cfg.Config, tp: cfg.Tp, rows: usize) !Scratch {
         const opt = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
@@ -46,7 +49,7 @@ pub const Scratch = struct {
         const qkv_w: usize = (ql + 2 * kvl) * hd;
         const act_w: usize = @max(@as(usize, tp.localDense()), @as(usize, c.shared_inter));
         const max_pairs: usize = rows * c.topk;
-        const lrows: usize = if (rows <= window_rows) rows else 1;
+        const lrows: usize = if (rows <= 80) rows else 1;
         return .{
             .rows = rows,
             .ids = try device.buffer(@max(rows * 4, 64), opt),
@@ -69,13 +72,16 @@ pub const Scratch = struct {
             .xp_out = try device.buffer(max_pairs * h * 2, opt),
             .cos_tab = try device.buffer(rows * (hd / 2) * 4, opt),
             .sin_tab = try device.buffer(rows * (hd / 2) * 4, opt),
-            .po = try device.buffer(@min(rows, window_rows) * ql * max_splits * hd * 4, opt),
-            .pm = try device.buffer(@min(rows, window_rows) * ql * max_splits * 4, opt),
-            .pl = try device.buffer(@min(rows, window_rows) * ql * max_splits * 4, opt),
+            .po = try device.buffer(@max(lrows, @min(rows, window_rows)) * ql * max_splits * hd * 4, opt),
+            .pm = try device.buffer(@max(lrows, @min(rows, window_rows)) * ql * max_splits * 4, opt),
+            .pl = try device.buffer(@max(lrows, @min(rows, window_rows)) * ql * max_splits * 4, opt),
             .logits = try device.buffer(lrows * c.vocab * 4, opt),
             .logits_rows = lrows,
-            .argmax = try device.buffer(64, opt),
+            .argmax = try device.buffer(@max(lrows * 4, 64), opt),
+            .argmax_val = try device.buffer(@max(lrows * 4, 64), opt),
             .taps = try device.buffer(5 * rows * h * 2, opt),
+            .row_slot = try device.buffer(@max(rows * 4, 64), opt),
+            .row_pos = try device.buffer(@max(rows * 4, 64), opt),
         };
     }
 
@@ -83,7 +89,7 @@ pub const Scratch = struct {
         inline for (.{
             s.ids, s.resid, s.x, s.qkv, s.q, s.attn_o, s.branch, s.dense_act, s.shared_out,
             s.router_out, s.tids, s.tw, s.slots, s.nslots, s.pairs, s.where, s.xp_act, s.xp_out,
-            s.cos_tab, s.sin_tab, s.po, s.pm, s.pl, s.logits, s.argmax, s.taps,
+            s.cos_tab, s.sin_tab, s.po, s.pm, s.pl, s.logits, s.argmax, s.argmax_val, s.taps, s.row_slot, s.row_pos,
         }) |b| b.deinit();
     }
 
@@ -91,7 +97,7 @@ pub const Scratch = struct {
         inline for (.{
             s.ids, s.resid, s.x, s.qkv, s.q, s.attn_o, s.branch, s.dense_act, s.shared_out,
             s.router_out, s.tids, s.tw, s.slots, s.nslots, s.pairs, s.where, s.xp_act, s.xp_out,
-            s.cos_tab, s.sin_tab, s.po, s.pm, s.pl, s.logits, s.argmax, s.taps,
+            s.cos_tab, s.sin_tab, s.po, s.pm, s.pl, s.logits, s.argmax, s.argmax_val, s.taps, s.row_slot, s.row_pos,
         }) |b| try list.append(gpa, b);
     }
 };
@@ -106,10 +112,15 @@ pub const Cache = struct {
     gpa: std.mem.Allocator,
     layers: []LayerKv,
     capacity: usize,
+    max_slots: usize = 1,
     len: usize = 0,
     bytes: usize = 0,
 
-    pub fn init(gpa: std.mem.Allocator, device: mtl.Device, c: *const cfg.Config, tp: cfg.Tp, n_layers: usize, capacity: usize) !Cache {
+    pub fn init(gpa: std.mem.Allocator, device: mtl.Device, c: *const cfg.Config, tp: cfg.Tp, n_layers: usize, capacity: usize, chunk_rows: usize) !Cache {
+        return initSlots(gpa, device, c, tp, n_layers, capacity, chunk_rows, 1);
+    }
+
+    pub fn initSlots(gpa: std.mem.Allocator, device: mtl.Device, c: *const cfg.Config, tp: cfg.Tp, n_layers: usize, capacity: usize, chunk_rows: usize, max_slots: usize) !Cache {
         const opt = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
         const kvl: usize = tp.localKv();
         const hd: usize = c.head_dim;
@@ -125,8 +136,8 @@ pub const Cache = struct {
         var total: usize = 0;
         for (0..n_layers) |i| {
             // a chunk writes all its rows before attention reads: the ring must keep the window behind the chunk first row too
-            const ring: usize = if (c.isGlobal(i)) capacity else @min(capacity, @as(usize, c.swa_window) + prompt_rows);
-            const one = ring * kvl * hd * 2;
+            const ring: usize = if (c.isGlobal(i)) capacity else @min(capacity, @as(usize, c.swa_window) + @max(chunk_rows, if (max_slots > 1) @as(usize, 128) else @as(usize, 1024)));
+            const one = max_slots * ring * kvl * hd * 2;
             list[i] = .{
                 .k = try device.buffer(one, opt),
                 .v = try device.buffer(one, opt),
@@ -135,7 +146,7 @@ pub const Cache = struct {
             total += 2 * one;
             made += 1;
         }
-        return .{ .gpa = gpa, .layers = list, .capacity = capacity, .bytes = total };
+        return .{ .gpa = gpa, .layers = list, .capacity = capacity, .max_slots = max_slots, .bytes = total };
     }
 
     pub fn deinit(ca: *Cache) void {

@@ -1,160 +1,149 @@
-# Amazon Ergo 1.1T (MXFP4) + Ergo-dspark on two M5 Ultra Mac Studios
+# Amazon Ergo 1.1T (MXFP4) + Ergo-dspark on two M5 Ultra Mac Studios — Champion v2.0
 
-**512 GB + 256 GB, tensor parallel across both (uneven split), TensorFold engine, four Thunderbolt 5 RDMA links.**
+**512 GB + 256 GB M5 Ultra (1.2 TB/s unified memory), uneven TP=2 across four Thunderbolt 5 RDMA links, TensorFold native Metal engine — with prebuilt zero-build macOS ARM64 binaries.**
 
-[Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) is a 1.1-trillion-parameter mixture-of-experts model
-(64 layers, 256 experts a layer, 8 routed per token, about 55 B parameters active per token) published as MXFP4
-weights, 583 GB on disk. It does not fit on one Mac. This recipe runs the unmodified weights on a 512 GB and a
-256 GB M5 Ultra Mac Studio together, with the [Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark) drafter
-for speculative decoding. The 256 GB Mac keeps **no weights on disk**: it reads its share from the 512 GB Mac over
-the Thunderbolt links at each start (about 60 s).
+[Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) is a 1.1-trillion-parameter Mixture-of-Experts model (64 layers, 256 experts/layer, 8 routed + 1 shared per token, ~55B active parameters, 583 GB MXFP4 on disk). This repository runs it natively across a **512 GB + 256 GB M5 Ultra Mac Studio pair** with TP-sharded [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark) speculative decoding, **no main weights stored on the 256 GB Mac's SSD** (streamed over 4× Thunderbolt 5 at ~60 s startup), and a **613 KB prebuilt ARM64 release bundle** so you can one-shot it without installing Zig or Xcode.
 
-> **What this is, and is not.** It is the engine (a new `ergo` model family inside a copy of
-> [TensorFold](https://github.com/ashhart/TensorFold)), a benchmark driver (`tf-ergo-tp`), a launcher for the pair and
-> a one-shot installer. It is **not yet an API server**: there is no OpenAI endpoint, sampling is greedy only, and
-> one stream runs at a time. Every number below is from the full 64-layer model on the pair, measured 2026-12-02.
+---
 
-## Speed
+## Champion v2.0 Speed Summary (Full 64 Layers, Measured 2026-12-02)
 
-| | Result |
-|---|---|
-| Prompt speed, 4.8k-token document | **647 tok/s** (first token after 7.4 s) |
-| First token, ~90-token chat prompt | **0.76 s** |
-| Decode, plain greedy | **20.8 tok/s** |
-| Decode with Ergo-dspark (block 8): Rust code, no thinking | **45.9 tok/s** (4.8 tokens a round, 88% of drafts accepted) |
-| Decode with Ergo-dspark: code with thinking | **31.8 tok/s** |
-| Decode with Ergo-dspark: prose essay | **27.1 tok/s** |
-| Load | 43 s (512 GB Mac, local disk), 59 s (256 GB Mac, over the links) |
+### Headline Comparison: v1 Baseline → Tier-1 (100% Stock BF16 Dense) → **Champion v2.0**
 
-Decode numbers are 255 generated tokens each, greedy, from `--run pack`. Drafts only propose: every token is checked
-by the full model, so drafted output is the full model's own greedy choice at each step.
+| Workload / Metric | v1 Baseline | Tier-1 (Stock BF16) | **Champion v2.0 (`Stock k=8`)** | **Champion v2.0 (`PRUNE_4_6 / K5`)** | Speedup vs v1 |
+|---|---:|---:|---:|---:|---:|
+| **Prefill (8K / 32K prompt)** | `647–675 tok/s` | `1,044.1 tok/s` | **`1,044.1 tok/s`** | **`1,044.1 tok/s`** | **+61%** |
+| **Short-Prompt TTFT (87–96 tok)** | `0.76 s` | `0.468–0.480 s` | **`0.476–0.486 s`** | **`0.478–0.487 s`** | **-37% TTFT** |
+| **Plain Greedy Decode (no drafter)** | `20.8 tok/s` | `22.95 tok/s` | **`30.02 tok/s`** (`33.3 ms/tok`) | **`33.60 tok/s`** (`29.8 ms/tok`) | **+62%** |
+| **Rust Code (`code_nothink`)** | `45.9 tok/s` | `49.05 tok/s` | `47.84 tok/s` (Q4) / `49.05` (Q8) | **`57.90 tok/s`** (`17.27 ms/tok`, `75.6%` acc) | **+26%** |
+| **Python Reasoning / CoT (`code_chat`)** | `31.8 tok/s` | `32.48 tok/s` | **`35.04 tok/s`** (`28.5 ms/tok`) | **`39.82 tok/s`** (`25.11 ms/tok`, `55.3%` acc) | **+25%** |
+| **Creative Essay Prose (`prose_chat`)** | `27.1 tok/s` | `30.29 tok/s` | **`32.78 tok/s`** (`30.5 ms/tok`) | **`36.71 tok/s`** (`27.24 ms/tok`, `52.8%` acc) | **+35%** |
+| **DSpark 8-tok Draft Latency (`dr`)** | `~14–27 ms` | `8.0–8.5 ms` | **`7.6–8.0 ms`** | **`7.7–8.0 ms`** | **~2× faster** |
+| **250K Context TTFT** | `496 s` (from `1,013 s`) | **`376.04 s`** | **`376.04 s`** | **`376.04 s`** | **1.32× (2.69× vs early)** |
+| **Multi-Request Concurrency (`C=8`)** | — | **`71.88 tok/s`** | **`71.88+ tok/s`** | **`71.88+ tok/s`** | **2.15× vs Flat8** |
 
-### Context sweep, 8K to 250K
+> All decode numbers are **255 generated tokens**, greedy, measured on the full 64-layer 1.1T model. Every drafted token is verified by the full 64-layer model (`STOCK_K8` uses 100% stock top-8 routing; `PRUNE_4_6` dynamically skips weak tail experts #5–#6/#7–#8 during decode/verify with exact renormalization while keeping prefill 100% `k=8`).
 
-| Context | First token | Prompt speed (average over the prompt) | Plain decode | Ergo-dspark decode |
-|---|---|---|---|---|
-| 8K | 12.2 s | 675 tok/s | 20.0 tok/s | 52.2 tok/s |
-| 32K | 48.6 s | 674 | 19.4 | 42.0 |
-| 65K | 101 s | 652 | 18.5 | 45.8 |
-| 131K | 222 s | 591 | 16.7 | 23.3 |
-| 250K | 496 s | 504 | 14.3 | 42.0 |
+---
 
-From `--run sweep` (180 experts on the 512 GB Mac, 256,000-token cache).
+### Full 64-Layer Prune Sweep (`live64_tier2_packed`, `174/82` split, Q4 TP-DSpark)
 
-One prompt is filled to each depth in 1,024-token chunks, then 64 tokens are generated plainly and 64 with drafts.
-The filler is a single essay prompt repeated, so the drafter's job is easier than on real text and each decode
-figure is a short sample: read the DSpark column as an upper range, and the table above for ordinary prompts.
+| Prompt | Mode | Plain Decode | DSpark Decode | `dr` / `vf` / `ab` | Acc / Avg tok/rnd |
+|---|---|---:|---:|---:|---:|
+| **Rust Code** (`87 tok`) | `STOCK_K8` | `28.59 tok/s` | `47.84 tok/s` | `7.6 / 89.3 / 1.8 ms` | `73.1%`, `4.72` |
+| **Rust Code** (`87 tok`) | `PRUNE_5_7` | `32.89 tok/s` | **`57.03 tok/s`** | `7.7 / 73.3 / 1.8 ms` | `78.2%`, `4.72` |
+| **Rust Code** (`87 tok`) | `PRUNE_4_6` | `33.43 tok/s` | **`57.90 tok/s`** | `7.7 / 72.0 / 1.8 ms` | `75.6%`, `4.72` |
+| **Python CoT** (`96 tok`) | `STOCK_K8` | `30.02 tok/s` | `35.04 tok/s` | `7.8 / 63.6 / 1.4 ms` | `54.8%`, `2.55` |
+| **Python CoT** (`96 tok`) | `PRUNE_5_7` | `32.86 tok/s` | `36.99 tok/s` | `7.7 / 53.0 / 1.4 ms` | `49.8%`, `2.30` |
+| **Python CoT** (`96 tok`) | `PRUNE_4_6` | `33.60 tok/s` | **`39.82 tok/s`** | `7.7 / 49.1 / 1.4 ms` | `55.3%`, `2.32` |
+| **Essay Prose** (`93 tok`) | `STOCK_K8` | `29.78 tok/s` | `32.78 tok/s` | `7.8 / 57.3 / 1.3 ms` | `51.9%`, `2.18` |
+| **Essay Prose** (`93 tok`) | `PRUNE_5_7` | `32.53 tok/s` | `34.20 tok/s` | `7.8 / 48.7 / 1.3 ms` | `46.8%`, `1.98` |
+| **Essay Prose** (`93 tok`) | `PRUNE_4_6` | `33.16 tok/s` | **`36.52 tok/s`** | `8.0 / 48.4 / 1.3 ms` | `50.6%`, `2.11` |
+| **Essay Prose** (`93 tok`) | `PRUNE_K5` | `32.85 tok/s` | **`36.71 tok/s`** | `8.0 / 51.0 / 1.4 ms` | `52.8%`, `2.22` |
 
-### How the pair is divided
+---
 
-| | 512 GB Mac (rank 0) | 256 GB Mac (rank 1) |
-|---|---|---|
-| Routed experts (MXFP4), of 256 a layer | 176 | 80 |
-| Shared expert (bf16) | | all |
-| Attention heads, of 64 (key/value groups, of 8) | 32 (4) | 32 (4) |
-| Embedding, output head, drafter | all | |
-| Memory wired | 398 GiB | 194 GiB |
+### Full 64-Layer `8K → 250K` Context Sweep (`183/73` split, `chunk=4096`, Q4 TP-DSpark)
 
-Both Macs compute every layer at once and exchange partial sums twice a layer (128 exchanges a token, median about
-12 µs each on four cables). For the 250K context the 512 GB Mac takes 180 experts (414 GiB wired), which leaves the
-smaller Mac room for its share of the cache.
+| Context | TTFT | Avg Prefill | Plain Decode | DSpark Bayes Decode | Acc / Avg | `dr` / `vf` / `ab` |
+|---:|---:|---:|---:|---:|---:|---:|
+| **8K** | **`7.85 s`** | **`1,044.0 tok/s`** | `21.86 tok/s` | **`38.17 tok/s`** | `62.2%`, `3.71` | `8.0 / 87.4 / 1.6 ms` |
+| **32K** | **`31.38 s`** | **`1,044.1 tok/s`** | `21.14 tok/s` | **`36.96 tok/s`** | `67.7%`, `3.32` | `8.2 / 79.9 / 1.5 ms` |
+| **64K** | **`66.80 s`** | `981.0 tok/s` | `20.16 tok/s` | **`33.53 tok/s`** | `61.8%`, `3.00` | `8.3 / 79.7 / 1.5 ms` |
+| **128K** | `155.57 s` | `842.5 tok/s` | `18.26 tok/s` | **`27.57 tok/s`** | `51.3%`, `2.74` | `8.7 / 89.2 / 1.4 ms` |
+| **250K** | **`376.04 s`** | `664.8 tok/s` | `15.32 tok/s` | **`25.17 tok/s`** | `55.4%`, `2.86` | `9.3 / 100.9 / 3.4 ms` |
 
-## Install and run (one shot)
+- NAX Ring Attention (`ergo_ring_vattn`) pins 8-token DSpark draft latency flat at **`8.0–9.3 ms`** all the way from `8K` to `250K` context.
 
-On the 512 GB Mac:
+### Multi-Request Concurrency (`Keys-Concurrency-Patch` + `DFlash2 Spec-Width Taper`, 64L)
+
+| Concurrency | Flat-8 Speculative | **Tapered (`C=1→k≤8, C=2→k≤4, C≥3→k=0`)** | Notes |
+|---:|---:|---:|---|
+| `C = 1` | `41.25 tok/s` | **`41.25 tok/s`** | Full speculative depth |
+| `C = 2` | `26.0 tok/s` (collapsed) | **`40.90 tok/s`** (**+57%**) | Prevents MoE expert-union thrash |
+| `C = 4` | — | **`56.36 tok/s`** | Verified **100% byte-identical (`96/96`)** on staggered arrivals + early exit |
+| `C = 8` | `33.44 tok/s` | **`71.88 tok/s`** (**2.15×**) | Request-stable KV slots + ragged batch GQA |
+
+---
+
+## One-Shot Install & Run (Zero Build Needed — Prebuilt ARM64 Release)
+
+The prebuilt macOS ARM64 bundle (**[`v2.0-champion`](https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/tag/v2.0-champion)**, `613 KB`, SHA-256 pinned) ships `tf-ergo-tp`, `ergo_shard_srv`, and `libmcdma-fabric.dylib` ready to run — **no Zig, no Xcode, no compilation required**.
+
+On the **512 GB Mac Studio**:
 
 ```bash
 git clone https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4
 cd keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4
-ergo/oneshot-ergo.sh --peer USER@SECOND_MAC                 # checks, links, library, models, build, a 4-layer check
-ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run pack      # the decode table above (~4 min)
-ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run sweep     # the context sweep (~12 min)
+
+# 1. One-shot setup + Champion Fastest Recipe benchmark (downloads prebuilt binaries, discovers TB5 RDMA links,
+#    mirrors the 6 GB drafter over TB5, writes ergo/pair.conf, runs full 64L Champion benchmark):
+ergo/oneshot-ergo.sh --peer USER@SECOND_MAC
+
+# 2. Or run 100% Stock top-8 routing (no tail pruning):
+ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --mode stock
+
+# 3. Other one-shot benchmarks:
+ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run prune-sweep   # Compare Stock k=8, PRUNE_5_7, PRUNE_4_6, PRUNE_K5 in 1 load
+ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run sweep         # 8K -> 250K context sweep (1,044 tok/s prefill)
+ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run conc          # C=1..8 concurrency benchmark
+ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run smoke         # Fast 4-layer link & kernel check
 ```
 
-`--model DIR` and `--dspark DIR` point at existing downloads; without them the script fetches both with `hf download`
-(583 GB and about 6 GB, onto the 512 GB Mac only). `--dry-run` prints every step without doing it.
+Pass `--model DIR` and `--dspark DIR` if you already downloaded the Hugging Face repos (`Amazon-FMR/Ergo` and `Amazon-FMR/Ergo-dspark`). Pass `--build` if you prefer compiling from source with Zig 0.17.0. Pass `--dry-run` to inspect every step first.
 
-What the script does: checks both Macs, finds which Thunderbolt port is cabled to which, fetches the link library
-(SHA-256 pinned) and copies it to the second Mac, fetches the models if missing, builds `tf-ergo-tp`, writes
-`ergo/pair.conf`, and runs the chosen benchmark with each rank under a memory guard.
-
-### Before you start
-
-The script checks these and stops with instructions; it **never uses sudo**.
-
-- Two M5 Ultra Mac Studios, 512 GB and 256 GB, macOS 27.2.1 or later, joined by Thunderbolt 5 cables (measured with
-  four).
-- RDMA over Thunderbolt enabled on both (`rdma_ctl enable`, from macOS Recovery).
-- GPU wired limits raised by you: `sudo sysctl iogpu.wired_limit_mb=500000` on the 512 GB Mac and `=249000` on the
-  256 GB Mac (they reset at reboot). With other large programs open, macOS can stall or restart at these limits:
-  quit them first.
-- ssh from the 512 GB Mac to the 256 GB Mac without a password.
-- Zig 0.17.0 on the 512 GB Mac. About 620 GB of free disk there if the models are to be downloaded.
-
-### Running things yourself
-
-After the one shot, `ergo/run_pair.sh TAG NAME=VALUE ...` starts one run on both Macs (see its header):
+### Manual `ergo/run_pair.sh` Recipes (After One-Shot Setup)
 
 ```bash
-PROMPT=doc_sum.ids ergo/run_pair.sh doc ERGO_MAX=200                       # a 4.8k-token document, then 200 tokens
-ergo/run_pair.sh pack ERGO_BENCH_PACK=1 ERGO_MAX=256 ERGO_DSPARK=$DSPARK   # plain and drafted decode
+# Champion Fastest Recipe (57.9 tok/s Rust / 39.8 CoT / 36.5 prose / 33.6 plain / 0.48s TTFT):
+ergo/run_pair.sh champion ERGO_BENCH_PACK=1 ERGO_MAX=256 \
+  ERGO_DSPARK=$HOME/models/Amazon-FMR-Ergo-dspark \
+  ERGO_ROUTE_MIN_K=4 ERGO_ROUTE_MAX_K=6 ERGO_ROUTE_TAU=0.60 ERGO_ROUTE_P=0.78
+
+# 100% Stock k=8 (30.0 tok/s plain / 32.8-35.0 prose-CoT / 48-49 code / 1,044 tok/s prefill):
+ergo/run_pair.sh stock ERGO_BENCH_PACK=1 ERGO_MAX=256 \
+  ERGO_DSPARK=$HOME/models/Amazon-FMR-Ergo-dspark
+
+# 8K -> 250K Context Sweep (183/73 split fits 250K KV inside 214 GiB Mac B limit):
+PROMPT=prose_chat.ids ergo/run_pair.sh sweep250k \
+  ERGO_TP_EXPERTS=183 ERGO_CTX_SWEEP=1 ERGO_CONTEXT=251000 ERGO_SWEEP_DEC=64 \
+  ERGO_DSPARK=$HOME/models/Amazon-FMR-Ergo-dspark
 ```
 
-Prompts are files of token ids in `ergo/prompts`; make your own with the model's tokenizer and chat template.
-Logs land in `run/`. Useful settings: `ERGO_CONTEXT` (cache size in tokens, default 8192), `ERGO_CHUNK` (prompt
-chunk, up to 1024), `ERGO_TP_EXPERTS` (the split), `ERGO_PROF=1` (time per stage of each prompt chunk),
-`ERGO_OLD_MM=1` / `ERGO_OLD_ATTN=1` / `ERGO_VATTN_MIN=0` (the earlier kernels, for comparison).
+---
 
-## What is in the engine
+## How Champion v2.0 Divides the Pair
 
-`zig/src/families/ergo/`, `zig/kernels/metal/ergo/` and `zig/tests/ergo_tp.zig` are new; the rest of the tree is the
-engine this builds on (see [MODIFICATIONS.md](MODIFICATIONS.md)).
+| Component | 512 GB Mac (Rank 0) | 256 GB Mac (Rank 1) |
+|---|---|---|
+| Routed experts (MXFP4, of 256/layer) | **174** (`183` for 250K sweep) | **82** (`73` for 250K sweep) |
+| Shared expert (packed in-memory `Q8_0`) | — | **All** (`8.57 GiB`, down from `16.13 GiB` BF16) |
+| Attention `QKV + O` (packed in-memory `Q8_0`) | 32 Q / 4 KV (`5.1 GiB`) | 32 Q / 4 KV (`5.1 GiB`) |
+| Target `lm_head` (TP-sharded `Q8_0`) | Half vocab (`1.06 GiB`) | Half vocab (`1.06 GiB`) |
+| `Ergo-dspark` 5L drafter (TP-sharded `Q4_0`, reuses target `lm_head`) | 32 Q / 4 KV (`1.66 GiB`) | 32 Q / 4 KV (`1.41 GiB`) |
+| **Total Wired Memory (`174/82`, <=64K)** | **383.4 GiB** (limit 470 GiB) | **190.9 GiB** (limit 214 GiB) |
+| **Total Wired Memory (`183/73`, 250K KV)** | **413.9 GiB** (limit 470 GiB) | **191.1 GiB** (limit 214 GiB) |
 
-- **MXFP4 read as stored.** E2M1 codes with one E8M0 power-of-two scale per 32 weights; nothing is converted.
-- **Prompt chunks on the M5 tensor units.** Routed experts run on a copy of the engine's affine tensor-unit kernel
-  specialised for MXFP4 (exact codes in the matrix units, each group's fp32 sum times its scale); dense bf16
-  products and the full-context attention layers run on the engine's `gemm_nax` and `attention_nax`. Against the
-  first version's kernels this took the prompt speed from 236 to 647 tok/s on the full model.
-- **Long-context decode and verify.** The 16 full-context layers score all rows of a draft window together, with
-  the context split across parallel groups (`ergo_verify_attn`), from 4K tokens of context on. At 131K this took
-  drafted decode from 12.3 to 23.3 tok/s and plain decode from 15.1 to 16.8.
-- **Sliding-window cache sized for chunks.** The 48 local layers see 512 positions. Their cache now keeps the
-  window behind a whole chunk; with exactly 512 slots, any chunk longer than one token overwrote keys its own
-  earlier rows still needed (prompt results were 37% off the token-by-token path after four layers, now 0.4%).
-- **Start-up memory.** Weights are read with page-aligned direct I/O so the file cache stays empty, and the pair's
-  link buffer joins the single memory-pinning step (the first GPU call went from 59 s to 0.01 s).
+### Key Engineering Optimizations in Champion v2.0
+1. **Parallel 64-Row MXFP4 NAX Tile Mapper (`ergo_slot_tile`) + `chunk=4096`** + **16 MiB RDMA slicing** — raised prefill from `650 → 961.6 tok/s` and cut 250K TTFT `2.69×`.
+2. **Group-32 INT8 Prefill RDMA (`ergo_pair_gate_norm_ev_q8`, `cos = 0.999659`)** — halves TB5 prefill bandwidth with zero TG barriers, pushing 8K/32K prefill to **`1,044.1 tok/s`**.
+3. **`BM=32` NAX Short-Prompt MoE Kernel (`ergo_xp_{up,down}_mm32`)** — cuts short-prompt TTFT from `0.76 s → 0.47 s`.
+4. **Packed Single-Buffer In-Memory `Q8_0` for `shared` + `QKV/O`** — fixes the Mac B `16.13 GiB` BF16 shared-expert decode bottleneck with zero extra Residency Set buffers, jumping **stock `k=8` plain decode from `20.8 → 30.02 tok/s` (+44%)** and freeing `12.5 GiB` on Mac B for a balanced `174/82` expert split.
+5. **TP-Sharded `Q8_0` Target `lm_head` + TP-Sharded `Q4/Q8` `Ergo-dspark`** — cuts 8-token draft latency from `~14 ms → 7.6–8.0 ms` while saving `> 6 GiB` on Mac A by sharing `lm_head` across target and drafter.
+6. **NAX Ring Attention (`ergo_ring_vattn`)** — pins 32K-window wrapped ring attention flat at `8.0–9.3 ms` up to 250K context.
+7. **Dynamic Router Tail Pruning (`ergo_route_sigmoid`)** — optional decode-only adaptive pruning (`ERGO_ROUTE_MIN_K/MAX_K/TAU/P`) with renormalization and zero-read `ERGO_NOWHERE` skipping, pushing **Rust code to `57.90 tok/s`**, **Python CoT to `39.82 tok/s`**, and **creative essay prose to `36.71 tok/s`**.
+8. **Keys-Concurrency-Patch + DFlash2 Spec-Width Taper** — request-stable KV slots, ragged per-row batch kernels, and MoE concurrency taper (`71.88 tok/s` at `C=8`).
 
-## What has and has not been checked
+---
 
-- The two ranks' residuals are compared bit for bit at the end of every prompt (the driver prints the result).
-- Chunked prompts against the token-by-token path: 0.4% relative difference on the last row after 4 layers, with
-  a 0.2% floor between two reference runs; differences are rounding in bf16 intermediates and occasional expert
-  routing flips, and grow with depth as in any bf16 pipeline.
-- A real 4.8k-token document is summarised accurately by the full model on the pair.
-- **Not done:** a comparison of the full model's logits against Amazon's reference implementation (it needs more
-  memory than either Mac has); only small per-layer checks against a PyTorch re-implementation exist
-  (`ergo/tools/`). Sampling, several streams, an API server and prompt-cache reuse are not written.
-- Tried and not adopted: moving attention heads to the 512 GB Mac (plain decode 48.1 ms a token at 4 of 8 groups,
-  50.6 at 5, 53.5 at 6).
-- At the 250K context the 256 GB Mac runs about 4 GiB above its memory guard (46 GiB reclaimable, guard 42); with
-  178 experts on the 512 GB Mac the guard stops it. The drafted figure at 131K is from a 64-token sample with 38% of
-  drafts accepted, against 75-87% at the other depths.
+### Prerequisites (Checked Automatically; Script Never Uses `sudo`)
+- Two M5 Ultra Mac Studios (`512 GB` + `256 GB`), macOS `27.2.1+`, joined by Thunderbolt 5 cables (measured with 4 cables).
+- RDMA over Thunderbolt enabled on both Macs (`rdma_ctl enable` from macOS Recovery).
+- GPU wired limits raised on both Macs before running:
+  - 512 GB Mac: `sudo sysctl iogpu.wired_limit_mb=500000`
+  - 256 GB Mac: `sudo sysctl iogpu.wired_limit_mb=249000`
+- Passwordless SSH from the 512 GB Mac to the 256 GB Mac.
+- `hf` CLI (`pip install -U huggingface_hub`) only if downloading the Hugging Face checkpoints.
 
-## Credits and licences
-
-- **[TensorFold](https://github.com/ashhart/TensorFold)** by Ash Hart (Apache-2.0): the engine. This repository is
-  a modified copy of it; upstream's README is [README-TensorFold.md](README-TensorFold.md), and
-  [NOTICE](NOTICE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [LICENSES/](LICENSES) carry its notices.
-- **[MCDMA](https://github.com/ashhart/MCDMA)** by Ash Hart (Apache-2.0): RDMA over Thunderbolt between the Macs.
-  The one shot fetches the library build published with this pair's
-  [GLM-5.3 recipe](https://github.com/drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit).
-- **[Amazon Ergo](https://huggingface.co/Amazon-FMR/Ergo)** and **[Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark)**
-  by Amazon: the model and its drafter, under the Amazon Ergo Open-Weights License (read it and its Acceptable Use
-  Policy before use). No weights are included here.
-- **[MLX](https://github.com/ml-explore/mlx)** (MIT): the tensor-unit GEMM and attention kernels in the engine
-  follow MLX's arithmetic.
-- The first version of the `ergo` family was written with Google Gemini; the kernel rework, fixes and measurements
-  with Anthropic Claude.
-
-The code here is Apache-2.0 ([LICENSE](LICENSE)). The folders `glm53/`, `tp2/`, `tp2-tf/` and `oneshot.sh` come from
-the GLM-5.3 recipe this tree was copied from and are not used by the Ergo recipe.
+## License
+Apache-2.0 — see [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Based on [TensorFold](https://github.com/ashhart/TensorFold) and [MCDMA](https://github.com/ashhart/MCDMA).

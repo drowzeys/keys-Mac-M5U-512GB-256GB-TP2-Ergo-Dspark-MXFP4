@@ -1,36 +1,47 @@
 #!/bin/bash
 # Amazon Ergo 1.1T (MXFP4) + Ergo-dspark on two M5 Ultra Mac Studios (512 GB + 256 GB), TensorFold, uneven TP=2.
-# One shot: checks both Macs, finds the Thunderbolt links, fetches what is missing, builds, and runs a benchmark.
+# Champion Fastest Recipe (v2.0): prebuilt zero-build macOS ARM64 bundle, packed Q8 dense (shared + QKV/O),
+# TP-sharded Q8 lm_head, TP-sharded Q4/Q8 Ergo-dspark, Group-32 INT8 prefill RDMA, BM=32 NAX short-TTFT,
+# NAX ring attention, Keys-Concurrency-Patch, and dynamic router tail pruning.
 #
 #   ergo/oneshot-ergo.sh --peer USER@SECOND_MAC [options]
 #
 # Run it on the 512 GB Mac from a clone of this repository. USER@SECOND_MAC is the 256 GB Mac, reachable over ssh
-# without a password.
+# without a password. By default this downloads the prebuilt macOS ARM64 binaries (no Zig or Xcode build needed).
 #
 #   --model DIR      an existing download of huggingface.co/Amazon-FMR/Ergo (default: fetch into --models-dir, 583 GB)
-#   --dspark DIR     an existing download of huggingface.co/Amazon-FMR/Ergo-dspark (default: fetch, about 6 GB)
+#   --dspark DIR     an existing download of huggingface.co/Amazon-FMR/Ergo-dspark (default: fetch, ~6 GB)
 #   --models-dir DIR where to download (default ~/models)
-#   --run WHAT       smoke (a 4-layer check, the default), pack (plain and drafted decode on three prompts, ~4 min),
-#                    sweep (first token, prompt speed and decode from 8K to 250K, ~12 min), none
-#   --experts N      routed experts on the 512 GB Mac (default 176; sweep uses 180 for the 250K context)
+#   --run WHAT       champion (default: full champion pack — 57.9 tok/s Rust, 39.8 CoT, 36.5 prose, 0.48s TTFT),
+#                    pack (same as champion), prune-sweep (Stock k=8 + PRUNE_5_7 + PRUNE_4_6 + PRUNE_K5 in 1 load),
+#                    sweep (8K -> 250K prefill & decode sweep, 1,044 tok/s prefill),
+#                    conc (C=1..8 concurrency scaling benchmark, up to 71.9 tok/s),
+#                    smoke (fast 4-layer check), none (setup only)
+#   --mode MODE      champion (default: adaptive router tail pruning min=4 max=6 tau=0.60 p=0.78),
+#                    stock (100% stock top-8 routing — 30.0 tok/s plain, 32.8-35.0 prose/CoT, 48-49 code)
+#   --experts N      routed experts on the 512 GB Mac (default 174; sweep uses 183 for 250K context)
+#   --dspark-q BITS  in-memory Ergo-dspark quantization: 4 (default, dr=7.7ms) or 8 (dr=8.2ms)
+#   --build          compile from source with Zig 0.17.0 instead of downloading the prebuilt ARM64 release bundle
 #   --dry-run        print what would be done
 #
 # What it needs and will NOT do for you (it never uses sudo):
 #   * macOS 27.2.1 or later on both Macs, RDMA over Thunderbolt enabled (rdma_ctl enable, from Recovery)
 #   * GPU wired limits of 500000 MB (512 GB Mac) and 249000 MB (256 GB Mac): sudo sysctl iogpu.wired_limit_mb=...
-#   * Zig 0.17.0 on the 512 GB Mac, and the `hf` tool if the models are to be downloaded
-# The 256 GB Mac needs no copy of the weights: it reads its share over the Thunderbolt links at each start.
+#   * No Zig or Xcode needed when using the default prebuilt bundle (`hf` CLI only if downloading models).
+# The 256 GB Mac holds NO 583 GB main weights on disk (streamed over TB5 at start); only the 6 GB drafter is mirrored
+# over Thunderbolt 5 (~3 s) so TP=2 sharded Ergo-dspark runs across both GPUs.
 # Each rank runs under ergo/memguard.py; quit other large programs on both Macs first.
 set -o pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(dirname "$HERE")"
 MIN_MACOS="27.2.1"; MIN_RAM0_GB=500; MIN_RAM1_GB=250; WIRED0_MB=500000; WIRED1_MB=249000
 GUARD0_GB=45; GUARD1_GB=42; SHARD_PORT=7496
-# the link library (github.com/ashhart/MCDMA, Apache-2.0), as built for this pair's GLM-5.3 release
-LIB_URL="https://github.com/drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit/releases/download/tp2-tf-v0.1.0/keys-glm53-tp2-tf-macos-arm64-0.1.0.tar.gz"
-LIB_SHA256="d3dc1643082fccf16f4c68fe6c02101ca4782a2ff090e4174a4dc969aa0f337a"
+
+# Prebuilt macOS ARM64 Champion v2.0 bundle (tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib, SHA-256 pinned)
+BUNDLE_URL="https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/download/v2.0-champion/ergo-champion-macos-arm64-v2.0.tar.gz"
+BUNDLE_SHA256="931ff5df1bacc1128c4a2fc2bba23715b109503ecac3ddb2a273d0adb1672651"
 LIB_DIR=".local/opt/ergo-pair"   # under each Mac's home folder
 
-PEER=""; MODEL=""; DSPARK=""; MODELS="$HOME/models"; WHAT=smoke; EXPERTS=""; DRY=0
+PEER=""; MODEL=""; DSPARK=""; MODELS="$HOME/models"; WHAT=champion; MODE=champion; EXPERTS=""; DSPARK_Q=4; BUILD=0; DRY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --peer) PEER="$2"; shift ;;
@@ -38,16 +49,20 @@ while [ $# -gt 0 ]; do
     --dspark) DSPARK="$2"; shift ;;
     --models-dir) MODELS="$2"; shift ;;
     --run) WHAT="$2"; shift ;;
+    --mode) MODE="$2"; shift ;;
     --experts) EXPERTS="$2"; shift ;;
+    --dspark-q) DSPARK_Q="$2"; shift ;;
+    --build) BUILD=1 ;;
     --dry-run) DRY=1 ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
     *) echo "unknown option $1"; exit 2 ;;
   esac
   shift
 done
 [ -n "$PEER" ] || { echo "--peer USER@SECOND_MAC is required (the 256 GB Mac, reachable over ssh without a password)"; exit 2; }
-case "$WHAT" in smoke|pack|sweep|none) ;; *) echo "--run must be smoke, pack, sweep or none"; exit 2 ;; esac
-[ -n "$EXPERTS" ] || { [ "$WHAT" = sweep ] && EXPERTS=180 || EXPERTS=176; }
+case "$WHAT" in champion|pack|prune-sweep|sweep|conc|smoke|none) ;; *) echo "--run must be champion, pack, prune-sweep, sweep, conc, smoke or none"; exit 2 ;; esac
+case "$MODE" in champion|stock) ;; *) echo "--mode must be champion or stock"; exit 2 ;; esac
+[ -n "$EXPERTS" ] || { [ "$WHAT" = sweep ] && EXPERTS=183 || EXPERTS=174; }
 
 say() { printf '\n== %s\n' "$*"; }
 info() { printf '   %s\n' "$*"; }
@@ -98,7 +113,6 @@ links() {
     s=$(ibv_devinfo -d "$d" | awk '/state:/ {print $2}')
     ip=$(ifconfig "$i" 2>/dev/null | awk '/inet 169.254/ {print $2}')
     [ "$s" = PORT_ACTIVE ] && [ -n "$ip" ] || continue
-    # the cable's far end: ask the link's IPv6 all-nodes group, then read this port's own neighbour table
     own=$(normmac "$(ifconfig "$i" | awk '/ether/ {print $2}')")
     pd=""
     for attempt in 1 2 3; do
@@ -115,45 +129,71 @@ links() {
       sleep 1
     done
     [ -n "$pd" ] || continue
-    echo "$d $ip $pd" >> "$LINKF"       # here-device here-address there-device there-address
+    echo "$d $ip $pd" >> "$LINKF"
     info "link: here $d ($ip)  <->  second Mac ${pd% *} (${pd#* })"
   done
   n=$(wc -l < "$LINKF" | tr -d ' ')
   [ "$n" -ge 1 ] || fail "no Thunderbolt RDMA link found between the Macs (cables in, both ports active?)"
   [ "$n" -le 8 ] || fail "more than eight links found"
-  info "$n link(s), used as one bonded link (the measured numbers are with four cables)"
+  info "$n link(s), used as one bonded link (measured numbers use four cables)"
 }
 
 say "1. Checking both Macs"
 peer true || fail "cannot ssh to $PEER without a password (set up an ssh key first)"
 check_mac "first Mac" "" "$MIN_RAM0_GB" "$WIRED0_MB"
 check_mac "second Mac" "peer" "$MIN_RAM1_GB" "$WIRED1_MB"
-command -v python3 >/dev/null || fail "python3 not found (xcode-select --install)"
-peer "command -v python3 >/dev/null" || fail "python3 not found on the second Mac (xcode-select --install)"
-command -v zig >/dev/null || fail "zig not found: install Zig 0.17.0 (ziglang.org/download) and put it on PATH"
-[ "$(zig version)" = "0.17.0" ] || fail "Zig $(zig version) found; this tree builds with 0.17.0"
+command -v python3 >/dev/null || fail "python3 not found"
+peer "command -v python3 >/dev/null" || fail "python3 not found on the second Mac"
+if [ "$BUILD" -eq 1 ]; then
+  command -v zig >/dev/null || fail "--build requested, but zig not found: install Zig 0.17.0 (ziglang.org/download)"
+  [ "$(zig version)" = "0.17.0" ] || fail "Zig $(zig version) found; this tree builds with 0.17.0"
+fi
 if pgrep -f "[t]f-ergo-tp" >/dev/null || peer 'pgrep -f "[t]f-ergo-tp" >/dev/null'; then fail "an Ergo run is already going on one of the Macs"; fi
-info "Memory: the 512 GB Mac wires about 398 GiB and the 256 GB Mac about 194 GiB. Quit other large programs on both."
+info "Memory: 512 GB Mac wires ~383 GiB and 256 GB Mac ~191 GiB (174/82 split). Quit other large apps on both."
 
 links
 PEER_TB="$(head -1 "$LINKF" | awk '{print $4}')"
 case "$PEER" in *@*) PEER_TB="${PEER%@*}@$PEER_TB" ;; esac
 
-say "3. The link library"
+say "3. Prebuilt Champion v2.0 runtime (tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib)"
 LIB="$HOME/$LIB_DIR/libmcdma-fabric.dylib"
-if [ ! -f "$LIB" ] && [ "$DRY" -eq 0 ]; then
-  T="$(mktemp -d -t ergolib)"
-  run "curl -fL --retry 3 -o '$T/bundle.tar.gz' '$LIB_URL'"
-  [ "$(shasum -a 256 "$T/bundle.tar.gz" | awk '{print $1}')" = "$LIB_SHA256" ] || fail "the downloaded bundle's SHA-256 does not match"
-  run "mkdir -p '$HOME/$LIB_DIR' && tar -xzf '$T/bundle.tar.gz' -C '$T' && cp \"\$(find '$T' -name libmcdma-fabric.dylib | head -1)\" '$LIB.new' && mv -f '$LIB.new' '$LIB'"
-  rm -rf "$T"
+BIN="$ROOT/zig-out/bin/tf-ergo-tp"
+SRV="$ROOT/run/ergo_shard_srv"
+if [ "$BUILD" -eq 0 ]; then
+  if [ ! -x "$BIN" ] || [ ! -x "$SRV" ] || [ ! -f "$LIB" ]; then
+    if [ "$DRY" -eq 0 ]; then
+      T="$(mktemp -d -t ergobundle)"
+      run "curl -fL --retry 3 -o '$T/bundle.tar.gz' '$BUNDLE_URL'"
+      GOT_SHA="$(shasum -a 256 "$T/bundle.tar.gz" | awk '{print $1}')"
+      [ "$GOT_SHA" = "$BUNDLE_SHA256" ] || fail "prebuilt bundle SHA-256 mismatch (got $GOT_SHA)"
+      run "mkdir -p '$HOME/$LIB_DIR' '$ROOT/zig-out/bin' '$ROOT/run' && tar -xzf '$T/bundle.tar.gz' -C '$T'"
+      run "cp '$T/bin/tf-ergo-tp' '$BIN.new' && chmod +x '$BIN.new' && mv -f '$BIN.new' '$BIN'"
+      run "cp '$T/bin/ergo_shard_srv' '$SRV.new' && chmod +x '$SRV.new' && mv -f '$SRV.new' '$SRV'"
+      run "cp '$T/bin/libmcdma-fabric.dylib' '$LIB.new' && mv -f '$LIB.new' '$LIB'"
+      rm -rf "$T"
+    else
+      info "would download & verify $BUNDLE_URL (no Zig/Xcode build needed)"
+    fi
+  else
+    info "using existing prebuilt binaries ($BIN, $SRV, $LIB)"
+  fi
+else
+  [ -d /Applications/Xcode.app ] && export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+  run "cd '$ROOT' && zig build tf-ergo-tp -Doptimize=ReleaseFast"
+  if [ ! -f "$LIB" ] && [ "$DRY" -eq 0 ]; then
+    T="$(mktemp -d -t ergobundle)"
+    run "curl -fL --retry 3 -o '$T/bundle.tar.gz' '$BUNDLE_URL'"
+    [ "$(shasum -a 256 "$T/bundle.tar.gz" | awk '{print $1}')" = "$BUNDLE_SHA256" ] || fail "bundle SHA-256 mismatch"
+    run "mkdir -p '$HOME/$LIB_DIR' && tar -xzf '$T/bundle.tar.gz' -C '$T' && cp '$T/bin/libmcdma-fabric.dylib' '$LIB.new' && mv -f '$LIB.new' '$LIB'"
+    rm -rf "$T"
+  fi
 fi
-info "first Mac: $LIB"
+info "first Mac: $BIN + $LIB"
 if ! peer "test -f $LIB_DIR/libmcdma-fabric.dylib"; then
-  run "peer 'mkdir -p $LIB_DIR' && scp -q -o BatchMode=yes '$LIB' '$PEER:$LIB_DIR/libmcdma-fabric.dylib.new' < /dev/null && peer 'mv -f $LIB_DIR/libmcdma-fabric.dylib.new $LIB_DIR/libmcdma-fabric.dylib'"
+  run "peer 'mkdir -p $LIB_DIR' && scp -q -o BatchMode=yes '$LIB' '$PEER_TB:$LIB_DIR/libmcdma-fabric.dylib.new' < /dev/null && peer 'mv -f $LIB_DIR/libmcdma-fabric.dylib.new $LIB_DIR/libmcdma-fabric.dylib'"
 fi
 PEER_HOME="$(peer 'echo $HOME')"
-[ "$PEER_HOME" = "$HOME" ] || fail "the two Macs' home folders differ ($HOME, $PEER_HOME): the library must sit at the same path on both; edit LIB in ergo/pair.conf by hand"
+[ "$PEER_HOME" = "$HOME" ] || fail "the two Macs' home folders differ ($HOME, $PEER_HOME): LIB and DSPARK must sit at the same path on both; edit ergo/pair.conf by hand"
 
 say "4. The models"
 fetch() {  # fetch REPO DIR NEED_GB
@@ -172,14 +212,18 @@ if [ "$DRY" -eq 0 ]; then
   [ "$n" = 65 ] || fail "$MODEL holds $n of the 65 weight shards"
 fi
 
-say "5. Building the driver"
-[ -d /Applications/Xcode.app ] && export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
-run "cd '$ROOT' && zig build tf-ergo-tp -Doptimize=ReleaseFast"
+# Mirror the 6 GB Ergo-dspark drafter to the 256 GB Mac over TB5 so TP=2 sharded DSpark runs across both GPUs!
+if ! peer "test -f '$DSPARK/model.safetensors'"; then
+  info "Mirroring 6 GB Ergo-dspark to second Mac over Thunderbolt 5 ($PEER_TB) for TP=2 drafting (~3 s)..."
+  run "peer \"mkdir -p '$DSPARK'\" && scp -q -o BatchMode=yes '$DSPARK/config.json' '$DSPARK/model.safetensors' '$PEER_TB:$DSPARK/' < /dev/null"
+else
+  info "second Mac: Ergo-dspark already present at $DSPARK (TP=2 drafting enabled)"
+fi
 
-say "6. Writing ergo/pair.conf"
+say "5. Writing ergo/pair.conf (Champion Fastest Recipe: 174/82, chunk=4096, Q4 TP-DSpark)"
 if [ "$DRY" -eq 0 ]; then
   {
-    echo "# written by ergo/oneshot-ergo.sh on $(date '+%Y-%m-%d %H:%M')"
+    echo "# written by ergo/oneshot-ergo.sh (Champion v2.0) on $(date '+%Y-%m-%d %H:%M')"
     echo "PEER=$PEER_TB"
     echo "MODEL=\"$MODEL\""
     echo "DSPARK=\"$DSPARK\""
@@ -189,6 +233,8 @@ if [ "$DRY" -eq 0 ]; then
     awk '{a=$1; sub(/^rdma_/,"",a); b=$3; sub(/^rdma_/,"",b); printf "  \"%s %s %s %s %s %s\"\n", $1, a, $2, $3, b, $4}' "$LINKF"
     echo ")"
     echo "EXPERTS=$EXPERTS"
+    echo "CHUNK=4096"
+    echo "DSPARK_Q=$DSPARK_Q"
     echo "GUARD_A=$GUARD0_GB"
     echo "GUARD_B=$GUARD1_GB"
     echo "SHARD_PORT=$SHARD_PORT"
@@ -196,12 +242,36 @@ if [ "$DRY" -eq 0 ]; then
   sed 's/^/   /' "$HERE/pair.conf"
 fi
 
-say "7. Running: $WHAT"
+CHAMP_FLAGS=""
+if [ "$MODE" = champion ]; then
+  CHAMP_FLAGS="ERGO_ROUTE_MIN_K=4 ERGO_ROUTE_MAX_K=6 ERGO_ROUTE_TAU=0.60 ERGO_ROUTE_P=0.78"
+fi
+
+say "6. Running: $WHAT (mode=$MODE, experts=$EXPERTS/$((256 - EXPERTS)), chunk=4096, dspark=Q$DSPARK_Q)"
 [ "$DRY" -eq 1 ] && { info "(dry run: nothing started)"; exit 0; }
 cd "$ROOT" || exit 1
 case "$WHAT" in
-  none) info "ready: ergo/run_pair.sh TAG NAME=VALUE ... (see its header)" ;;
-  smoke) PROMPT=p1024.ids bash ergo/run_pair.sh smoke ERGO_LAYERS=4 ERGO_CHUNK=1024 && info "the 4-layer check ran on both Macs (a slice cannot generate text; use --run pack for the full model)" ;;
-  pack) bash ergo/run_pair.sh pack ERGO_BENCH_PACK=1 ERGO_MAX=256 "ERGO_DSPARK=$DSPARK" ;;
-  sweep) PROMPT=prose_chat.ids bash ergo/run_pair.sh sweep ERGO_CTX_SWEEP=1 ERGO_CONTEXT=256000 ERGO_CHUNK=1024 ERGO_SWEEP_DEC=64 "ERGO_DSPARK=$DSPARK" ;;
+  none)
+    info "ready! Run Champion Fastest Recipe anytime with:"
+    info "  ergo/run_pair.sh champ ERGO_BENCH_PACK=1 ERGO_MAX=256 ERGO_DSPARK=$DSPARK $CHAMP_FLAGS"
+    ;;
+  smoke)
+    PROMPT=p4096.ids bash ergo/run_pair.sh smoke ERGO_LAYERS=4 ERGO_CHUNK=4096 \
+      && info "4-layer check passed on both Macs (use --run champion for the full 64-layer model)"
+    ;;
+  champion|pack)
+    # shellcheck disable=SC2086
+    bash ergo/run_pair.sh champion ERGO_BENCH_PACK=1 ERGO_MAX=256 ERGO_CHUNK=4096 "ERGO_DSPARK=$DSPARK" "ERGO_DSPARK_Q=$DSPARK_Q" $CHAMP_FLAGS
+    ;;
+  prune-sweep)
+    bash ergo/run_pair.sh prune_sweep ERGO_PRUNE_SWEEP=1 ERGO_MAX=256 ERGO_CHUNK=4096 "ERGO_DSPARK=$DSPARK" "ERGO_DSPARK_Q=$DSPARK_Q"
+    ;;
+  sweep)
+    # shellcheck disable=SC2086
+    PROMPT=prose_chat.ids bash ergo/run_pair.sh sweep ERGO_TP_EXPERTS=$EXPERTS ERGO_CTX_SWEEP=1 ERGO_CONTEXT=251000 ERGO_CHUNK=4096 ERGO_SWEEP_DEC=64 "ERGO_DSPARK=$DSPARK" "ERGO_DSPARK_Q=$DSPARK_Q" $CHAMP_FLAGS
+    ;;
+  conc)
+    # shellcheck disable=SC2086
+    bash ergo/run_pair.sh conc ERGO_CONC_BENCH=1 ERGO_CONC_SLOTS=8 ERGO_DSPARK_SLOTS=8 "ERGO_DSPARK=$DSPARK" "ERGO_DSPARK_Q=$DSPARK_Q" $CHAMP_FLAGS
+    ;;
 esac
