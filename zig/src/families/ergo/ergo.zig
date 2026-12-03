@@ -6,3 +6,4 @@ pub const model = @import("model.zig");
 pub const forward = @import("forward.zig");
 pub const Model = model.Model;
 pub const dspark = @import("dspark.zig");
+pub const serve = @import("serve.zig");

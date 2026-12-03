@@ -103,6 +103,31 @@ PROMPT=prose_chat.ids ergo/run_pair.sh sweep250k \
 
 ---
 
+## OpenAI API server (stock routing, sampling)
+
+`ergo/serve_pair.sh` runs the pair behind TensorFold's native server: `/v1/chat/completions` and `/v1/completions`,
+streaming, sampling, the model's chat template, and reuse of the cached prefix on a follow-up turn.
+
+```bash
+zig build native -Doptimize=ReleaseFast          # Zig 0.17.0; the prebuilt bundle does not include the server yet
+ergo/serve_pair.sh --context 100000              # http://127.0.0.1:8040/v1 on the 512 GB Mac
+ergo/serve_pair.sh --stop
+```
+
+Measured on the full 64 layers (2026-12-02): loads in 64 s; 387.9 GiB and 191.7 GiB kept wired at a 100,000-token
+context; a short request decodes at about 23 tok/s greedy and 19 tok/s sampled. One long request, reasoning on,
+temperature 1.0 and top-p 0.99: 71,142 tokens in 4,062 s (17.5 tok/s), ending on the model's own stop with a
+complete 81 KB single-file 3D game that ran as generated.
+
+Use sampling. With greedy decoding and reasoning on, the same request fell into a loop and repeated one paragraph
+until an 80,000-token limit.
+
+What the server does not do yet: it serves one request at a time, has no DSpark drafter, and gives no logprobs. In a
+non-streamed reply the reasoning is not separated from the answer (a streamed reply separates them until the end).
+The server keeps the whole output head as stored on the 512 GB Mac, since sampling reads every logit.
+
+---
+
 ## How Champion v2.0 Divides the Pair
 
 | Component | 512 GB Mac (Rank 0) | 256 GB Mac (Rank 1) |

@@ -301,11 +301,14 @@ pub const Tokenizer = struct {
         const whole = [_]Segment{.{ .start = 0, .end = normalized.len, .id = null }};
         // A normalized match in a mixed gap requires exact byte offsets; otherwise refuse it.
         const exact_offsets = if (t.normalizer) |*n| n.preservesBytes() else true;
-        if (added and spans.len > 0 and !exact_offsets and t.normalized.next(normalized, 0) != null)
+        // When no normalized added token is a special one (Amazon Ergo: runs of newlines and tabs), request text may
+        // spell them as any other text does, so they match everywhere, as the reference tokenizer does.
+        const plain = !exact_offsets and spans.len > 0 and t.normalizedArePlain();
+        if (added and spans.len > 0 and !exact_offsets and !plain and t.normalized.next(normalized, 0) != null)
             return error.UnsafeNormalizedAddedTokenMask;
         const segs: []const Segment = if (!added)
             &whole
-        else if (spans.len == 0)
+        else if (spans.len == 0 or plain)
             try t.splitAdded(ctx, &t.normalized, normalized)
         else if (exact_offsets)
             try t.splitAddedMasked(ctx, &t.normalized, normalized, spans, null)
@@ -326,6 +329,12 @@ pub const Tokenizer = struct {
                 if (spans.len > 0) try t.refuseAdded(ids.items[from..]);
             }
         }
+    }
+
+    /// Whether every added token matched after normalization is ordinary text (none is a special token).
+    fn normalizedArePlain(t: *const Tokenizer) bool {
+        for (t.added) |tok| if (tok.normalized and tok.special) return false;
+        return true;
     }
 
     /// Added-token split with tokenizers' lstrip and rstrip rules.
