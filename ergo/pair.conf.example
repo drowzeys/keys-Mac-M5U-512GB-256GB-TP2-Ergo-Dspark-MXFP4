@@ -24,7 +24,7 @@ LINKS=(
   "rdma_en13 en13 169.254.4.1  rdma_en13 en13 169.254.4.2"
 )
 
-# Champion Fastest Recipe defaults (with packed Q8 shared + QKV/O freeing 12.5 GiB on Mac B):
+# Defaults (with packed Q8 shared + QKV/O freeing 12.5 GiB on Mac B):
 #   174/82 for <= 64K contexts (~383 GiB Mac A / ~191 GiB Mac B)
 #   183/73 for 250K context sweep (~414 GiB Mac A / ~191 GiB Mac B)
 EXPERTS=174

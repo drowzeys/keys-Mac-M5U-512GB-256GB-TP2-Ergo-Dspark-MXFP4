@@ -6,11 +6,11 @@
 # Run on the 512 GB Mac from the repository root, after ergo/oneshot-ergo.sh (which downloads the prebuilt ARM64
 # binaries and writes ergo/pair.conf). NAME=VALUE pairs go to both ranks' environment:
 #
-#   Champion Fastest (57.9 Rust / 39.8 CoT / 36.5 prose / 33.6 plain / 0.48s TTFT):
-#     ERGO_BENCH_PACK=1 ERGO_MAX=256 ERGO_DSPARK=$DSPARK ERGO_ROUTE_MIN_K=4 ERGO_ROUTE_MAX_K=6 ERGO_ROUTE_TAU=0.60 ERGO_ROUTE_P=0.78
-#   100% Stock k=8 (30.0 plain / 32.8-35.0 prose-CoT / 48-49 code / 1,044 tok/s prefill):
+#   Benchmark pack, stock top-8 routing (30.0 plain / 32.8-35.0 prose and reasoning / 48 code / 1,044 tok/s prefill):
 #     ERGO_BENCH_PACK=1 ERGO_MAX=256 ERGO_DSPARK=$DSPARK
-#   Prune Sweep (compares Stock k=8, PRUNE_5_7, PRUNE_4_6, PRUNE_K5 in ONE 64L load):
+#   One prompt of your own (token ids in ergo/prompts/NAME.ids):
+#     PROMPT=NAME.ids ... ERGO_MAX=4000 ERGO_DSPARK=$DSPARK
+#   Experimental, changes the output (stock top-8 against three pruned-routing settings in one load):
 #     ERGO_PRUNE_SWEEP=1 ERGO_MAX=256 ERGO_DSPARK=$DSPARK
 #   8K -> 250K Context Sweep (1,044 tok/s prefill, flat 8-9ms DSpark):
 #     PROMPT=prose_chat.ids ERGO_TP_EXPERTS=183 ERGO_CTX_SWEEP=1 ERGO_CONTEXT=251000 ERGO_SWEEP_DEC=64 ERGO_DSPARK=$DSPARK

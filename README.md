@@ -8,38 +8,38 @@
 
 ## Champion v2.0 Speed Summary (Full 64 Layers, Measured 2026-12-02)
 
-### Headline Comparison: v1 Baseline → Tier-1 (100% Stock BF16 Dense) → **Champion v2.0**
+### Headline: stock routing (all 8 routed experts per token)
 
-| Workload / Metric | v1 Baseline | Tier-1 (Stock BF16) | **Champion v2.0 (`Stock k=8`)** | **Champion v2.0 (`PRUNE_4_6 / K5`)** | Speedup vs v1 |
-|---|---:|---:|---:|---:|---:|
-| **Prefill (8K / 32K prompt)** | `647–675 tok/s` | `1,044.1 tok/s` | **`1,044.1 tok/s`** | **`1,044.1 tok/s`** | **+61%** |
-| **Short-Prompt TTFT (87–96 tok)** | `0.76 s` | `0.468–0.480 s` | **`0.476–0.486 s`** | **`0.478–0.487 s`** | **-37% TTFT** |
-| **Plain Greedy Decode (no drafter)** | `20.8 tok/s` | `22.95 tok/s` | **`30.02 tok/s`** (`33.3 ms/tok`) | **`33.60 tok/s`** (`29.8 ms/tok`) | **+62%** |
-| **Rust Code (`code_nothink`)** | `45.9 tok/s` | `49.05 tok/s` | `47.84 tok/s` (Q4) / `49.05` (Q8) | **`57.90 tok/s`** (`17.27 ms/tok`, `75.6%` acc) | **+26%** |
-| **Python Reasoning / CoT (`code_chat`)** | `31.8 tok/s` | `32.48 tok/s` | **`35.04 tok/s`** (`28.5 ms/tok`) | **`39.82 tok/s`** (`25.11 ms/tok`, `55.3%` acc) | **+25%** |
-| **Creative Essay Prose (`prose_chat`)** | `27.1 tok/s` | `30.29 tok/s` | **`32.78 tok/s`** (`30.5 ms/tok`) | **`36.71 tok/s`** (`27.24 ms/tok`, `52.8%` acc) | **+35%** |
-| **DSpark 8-tok Draft Latency (`dr`)** | `~14–27 ms` | `8.0–8.5 ms` | **`7.6–8.0 ms`** | **`7.7–8.0 ms`** | **~2× faster** |
-| **250K Context TTFT** | `496 s` (from `1,013 s`) | **`376.04 s`** | **`376.04 s`** | **`376.04 s`** | **1.32× (2.69× vs early)** |
-| **Multi-Request Concurrency (`C=8`)** | — | **`71.88 tok/s`** | **`71.88+ tok/s`** | **`71.88+ tok/s`** | **2.15× vs Flat8** |
+The recipe runs Ergo with its stock top-8 routing. These are the numbers to quote.
 
-> All decode numbers are **255 generated tokens**, greedy, measured on the full 64-layer 1.1T model. Every drafted token is verified by the full 64-layer model (`STOCK_K8` uses 100% stock top-8 routing; `PRUNE_4_6` dynamically skips weak tail experts #5–#6/#7–#8 during decode/verify with exact renormalization while keeping prefill 100% `k=8`).
+| Workload / Metric | v1 Baseline | **Champion v2.0 (stock top-8)** | Change vs v1 |
+|---|---:|---:|---:|
+| **Prefill (8K / 32K prompt)** | `647–675 tok/s` | **`1,044.1 tok/s`** | **+61%** |
+| **Short-Prompt TTFT (87–96 tok)** | `0.76 s` | **`0.476–0.486 s`** | **-37%** |
+| **Plain Greedy Decode (no drafter)** | `20.8 tok/s` | **`30.02 tok/s`** (`33.3 ms/tok`) | **+44%** |
+| **Rust Code (`code_nothink`), DSpark** | `45.9 tok/s` | **`47.84 tok/s`** (`73.1%` acc) | +4% |
+| **Python Reasoning (`code_chat`), DSpark** | `31.8 tok/s` | **`35.04 tok/s`** (`54.8%` acc) | +10% |
+| **Essay Prose (`prose_chat`), DSpark** | `27.1 tok/s` | **`32.78 tok/s`** (`51.9%` acc) | +21% |
+| **DSpark 8-tok Draft Latency** | `~14–27 ms` | **`7.6–8.0 ms`** | ~2x faster |
+| **250K Context TTFT** | `496 s` | **`376.04 s`** | 1.32x |
 
----
+> Decode rows are **255 generated tokens**, greedy, full 64 layers; every drafted token is verified by the target.
 
-### Full 64-Layer Prune Sweep (`live64_tier2_packed`, `174/82` split, Q4 TP-DSpark)
+**Long tasks are slower than the 255-token rows.** One long request measured on the same build with stock routing
+(a 600-token prompt asking for a complete 3D browser game):
 
-| Prompt | Mode | Plain Decode | DSpark Decode | `dr` / `vf` / `ab` | Acc / Avg tok/rnd |
-|---|---|---:|---:|---:|---:|
-| **Rust Code** (`87 tok`) | `STOCK_K8` | `28.59 tok/s` | `47.84 tok/s` | `7.6 / 89.3 / 1.8 ms` | `73.1%`, `4.72` |
-| **Rust Code** (`87 tok`) | `PRUNE_5_7` | `32.89 tok/s` | **`57.03 tok/s`** | `7.7 / 73.3 / 1.8 ms` | `78.2%`, `4.72` |
-| **Rust Code** (`87 tok`) | `PRUNE_4_6` | `33.43 tok/s` | **`57.90 tok/s`** | `7.7 / 72.0 / 1.8 ms` | `75.6%`, `4.72` |
-| **Python CoT** (`96 tok`) | `STOCK_K8` | `30.02 tok/s` | `35.04 tok/s` | `7.8 / 63.6 / 1.4 ms` | `54.8%`, `2.55` |
-| **Python CoT** (`96 tok`) | `PRUNE_5_7` | `32.86 tok/s` | `36.99 tok/s` | `7.7 / 53.0 / 1.4 ms` | `49.8%`, `2.30` |
-| **Python CoT** (`96 tok`) | `PRUNE_4_6` | `33.60 tok/s` | **`39.82 tok/s`** | `7.7 / 49.1 / 1.4 ms` | `55.3%`, `2.32` |
-| **Essay Prose** (`93 tok`) | `STOCK_K8` | `29.78 tok/s` | `32.78 tok/s` | `7.8 / 57.3 / 1.3 ms` | `51.9%`, `2.18` |
-| **Essay Prose** (`93 tok`) | `PRUNE_5_7` | `32.53 tok/s` | `34.20 tok/s` | `7.8 / 48.7 / 1.3 ms` | `46.8%`, `1.98` |
-| **Essay Prose** (`93 tok`) | `PRUNE_4_6` | `33.16 tok/s` | **`36.52 tok/s`** | `8.0 / 48.4 / 1.3 ms` | `50.6%`, `2.11` |
-| **Essay Prose** (`93 tok`) | `PRUNE_K5` | `32.85 tok/s` | **`36.71 tok/s`** | `8.0 / 51.0 / 1.4 ms` | `52.8%`, `2.22` |
+| Run | Tokens | Speed | Drafts accepted |
+|---|---:|---:|---:|
+| Reasoning on, DSpark (hit the 24,000-token limit while still reasoning) | 23,999 | `18.5 tok/s` | `19.9%` |
+| Reasoning block closed, DSpark (wrote the whole game) | 21,185 | `34.6 tok/s` | `48.7%` |
+
+On long reasoning text the drafter is mostly wrong and each round costs about 131 ms to verify, so DSpark is slower
+there than plain decode.
+
+**Known gaps.** The engine has not been checked against Amazon's reference implementation. This build converts the
+attention, shared-expert and output-head weights from bf16 to 8-bit when it loads them (the routed experts stay
+MXFP4 as stored); that is where most of the plain-decode gain comes from, and its effect on output quality has not
+been measured yet.
 
 ---
 
@@ -76,15 +76,11 @@ On the **512 GB Mac Studio**:
 git clone https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4
 cd keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4
 
-# 1. One-shot setup + Champion Fastest Recipe benchmark (downloads prebuilt binaries, discovers TB5 RDMA links,
+# 1. One-shot setup + benchmark pack with stock top-8 routing (downloads prebuilt binaries, discovers TB5 RDMA links,
 #    mirrors the 6 GB drafter over TB5, writes ergo/pair.conf, runs full 64L Champion benchmark):
 ergo/oneshot-ergo.sh --peer USER@SECOND_MAC
 
-# 2. Or run 100% Stock top-8 routing (no tail pruning):
-ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --mode stock
-
-# 3. Other one-shot benchmarks:
-ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run prune-sweep   # Compare Stock k=8, PRUNE_5_7, PRUNE_4_6, PRUNE_K5 in 1 load
+# 2. Other one-shot benchmarks:
 ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run sweep         # 8K -> 250K context sweep (1,044 tok/s prefill)
 ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run conc          # C=1..8 concurrency benchmark
 ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run smoke         # Fast 4-layer link & kernel check
@@ -95,12 +91,7 @@ Pass `--model DIR` and `--dspark DIR` if you already downloaded the Hugging Face
 ### Manual `ergo/run_pair.sh` Recipes (After One-Shot Setup)
 
 ```bash
-# Champion Fastest Recipe (57.9 tok/s Rust / 39.8 CoT / 36.5 prose / 33.6 plain / 0.48s TTFT):
-ergo/run_pair.sh champion ERGO_BENCH_PACK=1 ERGO_MAX=256 \
-  ERGO_DSPARK=$HOME/models/Amazon-FMR-Ergo-dspark \
-  ERGO_ROUTE_MIN_K=4 ERGO_ROUTE_MAX_K=6 ERGO_ROUTE_TAU=0.60 ERGO_ROUTE_P=0.78
-
-# 100% Stock k=8 (30.0 tok/s plain / 32.8-35.0 prose-CoT / 48-49 code / 1,044 tok/s prefill):
+# Benchmark pack, stock top-8 routing (30.0 tok/s plain / 32.8-35.0 prose and reasoning / 48 code / 1,044 tok/s prefill):
 ergo/run_pair.sh stock ERGO_BENCH_PACK=1 ERGO_MAX=256 \
   ERGO_DSPARK=$HOME/models/Amazon-FMR-Ergo-dspark
 
@@ -131,8 +122,26 @@ PROMPT=prose_chat.ids ergo/run_pair.sh sweep250k \
 4. **Packed Single-Buffer In-Memory `Q8_0` for `shared` + `QKV/O`** — fixes the Mac B `16.13 GiB` BF16 shared-expert decode bottleneck with zero extra Residency Set buffers, jumping **stock `k=8` plain decode from `20.8 → 30.02 tok/s` (+44%)** and freeing `12.5 GiB` on Mac B for a balanced `174/82` expert split.
 5. **TP-Sharded `Q8_0` Target `lm_head` + TP-Sharded `Q4/Q8` `Ergo-dspark`** — cuts 8-token draft latency from `~14 ms → 7.6–8.0 ms` while saving `> 6 GiB` on Mac A by sharing `lm_head` across target and drafter.
 6. **NAX Ring Attention (`ergo_ring_vattn`)** — pins 32K-window wrapped ring attention flat at `8.0–9.3 ms` up to 250K context.
-7. **Dynamic Router Tail Pruning (`ergo_route_sigmoid`)** — optional decode-only adaptive pruning (`ERGO_ROUTE_MIN_K/MAX_K/TAU/P`) with renormalization and zero-read `ERGO_NOWHERE` skipping, pushing **Rust code to `57.90 tok/s`**, **Python CoT to `39.82 tok/s`**, and **creative essay prose to `36.71 tok/s`**.
+7. **Router tail pruning is off.** The engine can skip the weakest routed experts during decode, but that changes the model's output and is not part of this recipe (see "Experimental: router tail pruning" below).
 8. **Keys-Concurrency-Patch + DFlash2 Spec-Width Taper** — request-stable KV slots, ragged per-row batch kernels, and MoE concurrency taper (`71.88 tok/s` at `C=8`).
+
+## Experimental: router tail pruning (off by default, not recommended)
+
+The engine can run only the strongest 4–6 of the 8 routed experts per token during decode
+(`ERGO_ROUTE_MIN_K`, `ERGO_ROUTE_MAX_K`, `ERGO_ROUTE_TAU`, `ERGO_ROUTE_P`; `ergo/oneshot-ergo.sh --mode pruned`).
+It is faster and it changes what the model writes:
+
+| 255-token prompt | Stock top-8, DSpark | Pruned 4–6, DSpark |
+|---|---:|---:|
+| Rust code | `47.84 tok/s` | `57.90 tok/s` |
+| Python reasoning | `35.04 tok/s` | `39.82 tok/s` |
+| Essay prose | `32.78 tok/s` | `36.52 tok/s` |
+
+On the long game-writing request above, the pruned setting ran at `44.9 tok/s` against `34.6` for stock, and wrote a
+shorter program (14,438 tokens against 21,185) with a syntax error, a hill that rises instead of descending and a
+snow surface placed away from the course. The stock run's program had smaller faults (a misnamed function, a sign
+error). In the 255-token sweep the fixed 5-expert setting wrote Rust that does not compile. One request each is not a
+quality benchmark, but it is enough to keep pruning out of the recipe.
 
 ---
 

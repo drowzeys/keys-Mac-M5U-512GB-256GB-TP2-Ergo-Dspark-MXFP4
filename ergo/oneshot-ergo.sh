@@ -1,8 +1,9 @@
 #!/bin/bash
 # Amazon Ergo 1.1T (MXFP4) + Ergo-dspark on two M5 Ultra Mac Studios (512 GB + 256 GB), TensorFold, uneven TP=2.
-# Champion Fastest Recipe (v2.0): prebuilt zero-build macOS ARM64 bundle, packed Q8 dense (shared + QKV/O),
+# Champion v2.0: prebuilt zero-build macOS ARM64 bundle, packed Q8 dense (shared + QKV/O),
 # TP-sharded Q8 lm_head, TP-sharded Q4/Q8 Ergo-dspark, Group-32 INT8 prefill RDMA, BM=32 NAX short-TTFT,
-# NAX ring attention, Keys-Concurrency-Patch, and dynamic router tail pruning.
+# NAX ring attention and Keys-Concurrency-Patch. Routing is stock (all 8 routed experts per token) unless you ask
+# for --mode pruned.
 #
 #   ergo/oneshot-ergo.sh --peer USER@SECOND_MAC [options]
 #
@@ -12,13 +13,14 @@
 #   --model DIR      an existing download of huggingface.co/Amazon-FMR/Ergo (default: fetch into --models-dir, 583 GB)
 #   --dspark DIR     an existing download of huggingface.co/Amazon-FMR/Ergo-dspark (default: fetch, ~6 GB)
 #   --models-dir DIR where to download (default ~/models)
-#   --run WHAT       champion (default: full champion pack — 57.9 tok/s Rust, 39.8 CoT, 36.5 prose, 0.48s TTFT),
-#                    pack (same as champion), prune-sweep (Stock k=8 + PRUNE_5_7 + PRUNE_4_6 + PRUNE_K5 in 1 load),
+#   --run WHAT       champion (default: the benchmark pack — stock routing: 48 tok/s Rust, 35.0 reasoning, 32.8 prose,
+#                    30.0 plain, 0.48 s TTFT), pack (same as champion),
+#                    prune-sweep (experimental: stock top-8 against three pruned settings in one load),
 #                    sweep (8K -> 250K prefill & decode sweep, 1,044 tok/s prefill),
 #                    conc (C=1..8 concurrency scaling benchmark, up to 71.9 tok/s),
 #                    smoke (fast 4-layer check), none (setup only)
-#   --mode MODE      champion (default: adaptive router tail pruning min=4 max=6 tau=0.60 p=0.78),
-#                    stock (100% stock top-8 routing — 30.0 tok/s plain, 32.8-35.0 prose/CoT, 48-49 code)
+#   --mode MODE      stock (default: all 8 routed experts per token, the model as trained),
+#                    pruned (experimental, changes the output: runs 4-6 of the 8 routed experts during decode)
 #   --experts N      routed experts on the 512 GB Mac (default 174; sweep uses 183 for 250K context)
 #   --dspark-q BITS  in-memory Ergo-dspark quantization: 4 (default, dr=7.7ms) or 8 (dr=8.2ms)
 #   --build          compile from source with Zig 0.17.0 instead of downloading the prebuilt ARM64 release bundle
@@ -41,7 +43,7 @@ BUNDLE_URL="https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark
 BUNDLE_SHA256="931ff5df1bacc1128c4a2fc2bba23715b109503ecac3ddb2a273d0adb1672651"
 LIB_DIR=".local/opt/ergo-pair"   # under each Mac's home folder
 
-PEER=""; MODEL=""; DSPARK=""; MODELS="$HOME/models"; WHAT=champion; MODE=champion; EXPERTS=""; DSPARK_Q=4; BUILD=0; DRY=0
+PEER=""; MODEL=""; DSPARK=""; MODELS="$HOME/models"; WHAT=champion; MODE=stock; EXPERTS=""; DSPARK_Q=4; BUILD=0; DRY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --peer) PEER="$2"; shift ;;
@@ -61,7 +63,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$PEER" ] || { echo "--peer USER@SECOND_MAC is required (the 256 GB Mac, reachable over ssh without a password)"; exit 2; }
 case "$WHAT" in champion|pack|prune-sweep|sweep|conc|smoke|none) ;; *) echo "--run must be champion, pack, prune-sweep, sweep, conc, smoke or none"; exit 2 ;; esac
-case "$MODE" in champion|stock) ;; *) echo "--mode must be champion or stock"; exit 2 ;; esac
+case "$MODE" in stock|pruned) ;; *) echo "--mode must be stock or pruned"; exit 2 ;; esac
 [ -n "$EXPERTS" ] || { [ "$WHAT" = sweep ] && EXPERTS=183 || EXPERTS=174; }
 
 say() { printf '\n== %s\n' "$*"; }
@@ -220,7 +222,7 @@ else
   info "second Mac: Ergo-dspark already present at $DSPARK (TP=2 drafting enabled)"
 fi
 
-say "5. Writing ergo/pair.conf (Champion Fastest Recipe: 174/82, chunk=4096, Q4 TP-DSpark)"
+say "5. Writing ergo/pair.conf (174/82, chunk=4096, Q4 TP-DSpark)"
 if [ "$DRY" -eq 0 ]; then
   {
     echo "# written by ergo/oneshot-ergo.sh (Champion v2.0) on $(date '+%Y-%m-%d %H:%M')"
@@ -243,7 +245,7 @@ if [ "$DRY" -eq 0 ]; then
 fi
 
 CHAMP_FLAGS=""
-if [ "$MODE" = champion ]; then
+if [ "$MODE" = pruned ]; then
   CHAMP_FLAGS="ERGO_ROUTE_MIN_K=4 ERGO_ROUTE_MAX_K=6 ERGO_ROUTE_TAU=0.60 ERGO_ROUTE_P=0.78"
 fi
 
@@ -252,7 +254,7 @@ say "6. Running: $WHAT (mode=$MODE, experts=$EXPERTS/$((256 - EXPERTS)), chunk=4
 cd "$ROOT" || exit 1
 case "$WHAT" in
   none)
-    info "ready! Run Champion Fastest Recipe anytime with:"
+    info "ready! Run the benchmark pack anytime with:"
     info "  ergo/run_pair.sh champ ERGO_BENCH_PACK=1 ERGO_MAX=256 ERGO_DSPARK=$DSPARK $CHAMP_FLAGS"
     ;;
   smoke)
