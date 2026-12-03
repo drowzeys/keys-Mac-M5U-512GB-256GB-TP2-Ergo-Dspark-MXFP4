@@ -54,7 +54,8 @@ REMOTE_SPEC="$(echo "$SPEC" | sed -n 1p)"
 A_IPS="$(echo "$SPEC" | sed -n 2p)"
 
 # 2. the weight server for rank 1 (uses prebuilt run/ergo_shard_srv if present; compiles only as fallback)
-if ! pgrep -f "ergo_shard_srv .* $SHARD_PORT " >/dev/null; then
+if ! pgrep -f "ergo_shard_srv $MODEL $SHARD_PORT " >/dev/null; then
+  pkill -f "ergo_shard_srv .* $SHARD_PORT " 2>/dev/null || true
   [ -x "$RUN/ergo_shard_srv" ] || cc -O2 -o "$RUN/ergo_shard_srv" "$HERE/shard_srv.c" -lpthread
   # shellcheck disable=SC2086
   nohup "$RUN/ergo_shard_srv" "$MODEL" "$SHARD_PORT" $A_IPS > "$RUN/shard_srv.log" 2>&1 &
@@ -68,8 +69,13 @@ $SSH "$PEER" "mv -f $PEER_DIR/tf-ergo-tp.new $PEER_DIR/tf-ergo-tp"
 scp -q -o BatchMode=yes "$RUN/tp1.json" "$HERE/memguard.py" "$PEER:$PEER_DIR/" < /dev/null
 scp -q -o BatchMode=yes "$MODEL/config.json" "$MODEL/generation_config.json" "$MODEL/model.safetensors.index.json" \
   "$MODEL/tokenizer.json" "$HERE"/prompts/*.ids "$PEER:$PEER_DIR/meta/" < /dev/null
+[ -f "$MODEL/pw_v5_tables.bin" ] && scp -q -o BatchMode=yes "$MODEL/pw_v5_tables.bin" "$PEER:$PEER_DIR/meta/" < /dev/null
 
-EXTRA="ERGO_TP_EXPERTS=${EXPERTS:-174} ERGO_CHUNK=${CHUNK:-4096} ERGO_DSPARK_Q=${DSPARK_Q:-4} $EXTRA"
+if [ -n "${EXPERTS:-}" ]; then
+  EXTRA="ERGO_TP_EXPERTS=$EXPERTS ERGO_CHUNK=${CHUNK:-4096} ERGO_DSPARK_Q=${DSPARK_Q:-4} $EXTRA"
+else
+  EXTRA="ERGO_CHUNK=${CHUNK:-4096} ERGO_DSPARK_Q=${DSPARK_Q:-4} $EXTRA"
+fi
 # 4. rank 1 over ssh, rank 0 here, each under its memory guard
 $SSH "$PEER" "script -q /dev/null bash -c 'env ERGO_REMOTE_SHARDS=$REMOTE_SPEC ERGO_TP_SETTINGS=$PEER_DIR/tp1.json ERGO_TP_RANK=1 $EXTRA $PEER_DIR/tf-ergo-tp $PEER_DIR/meta $PEER_DIR/meta/$PROMPT & Q=\$!; python3 $PEER_DIR/memguard.py --pid \$Q --min-gb ${GUARD_B:-42} >$PEER_DIR/memguard.log 2>&1 & G=\$!; wait \$Q; RC=\$?; kill \$G 2>/dev/null; exit \$RC' < /dev/null" \
   > "$RUN/${TAG}-r1.log" 2>&1 &

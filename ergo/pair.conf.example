@@ -5,13 +5,14 @@
 PEER=user@169.254.1.2
 
 # Folders on the 512 GB Mac (mirror DSPARK to the same path on the 256 GB Mac for TP=2 drafting)
-MODEL="$HOME/models/Amazon-FMR-Ergo"            # huggingface.co/Amazon-FMR/Ergo, all 65 shards
+# Auto-detects both TensorFold/Ergo-TFQ-Balanced (426 GB, default even TP=2) and Amazon-FMR/Ergo (583 GB MXFP4).
+MODEL="$HOME/models/Ergo-TFQ-Balanced"          # huggingface.co/TensorFold/Ergo-TFQ-Balanced (426 GB, 3.0 bpw TFQ5)
 DSPARK="$HOME/models/Amazon-FMR-Ergo-dspark"    # huggingface.co/Amazon-FMR/Ergo-dspark (6 GB)
 
-# libmcdma-fabric.dylib (included in the v2.0-champion prebuilt bundle), at this same path on both Macs
+# libmcdma-fabric.dylib (included in the v3.0-tfq-even prebuilt bundle), at this same path on both Macs
 LIB="$HOME/.local/opt/ergo-pair/libmcdma-fabric.dylib"
 
-# A working folder on the 256 GB Mac (the binary, settings and small files go here; no 583 GB main weights)
+# A working folder on the 256 GB Mac (the binary, settings and small files go here; no 426 GB main weights)
 PEER_DIR=ergo-rank1   # relative to that Mac's home folder, or absolute
 
 # One line per Thunderbolt 5 link between the Macs:
@@ -24,10 +25,10 @@ LINKS=(
   "rdma_en13 en13 169.254.4.1  rdma_en13 en13 169.254.4.2"
 )
 
-# Defaults (with packed Q8 shared + QKV/O freeing 12.5 GiB on Mac B):
-#   174/82 for <= 64K contexts (~383 GiB Mac A / ~191 GiB Mac B)
-#   183/73 for 250K context sweep (~414 GiB Mac A / ~191 GiB Mac B)
-EXPERTS=174
+# Leave EXPERTS="" for automatic per-model defaults (zero expert pruning, stock top-8 routing):
+#   Ergo-TFQ-Balanced (even TP=2): 132/124 (<= 64K, ~223 GiB Mac A / ~195 GiB Mac B), 144/112 for 250K sweep
+#   Amazon-FMR/Ergo   (MXFP4):     174/82  (<= 64K, ~383 GiB Mac A / ~191 GiB Mac B), 183/73  for 250K sweep
+EXPERTS=""
 CHUNK=4096
 DSPARK_Q=4
 

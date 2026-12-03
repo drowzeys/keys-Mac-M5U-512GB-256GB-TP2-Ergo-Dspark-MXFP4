@@ -346,5 +346,6 @@ pub const inkling2_runtime = @embedFile("inkling2/runtime.metal");
 pub const ergo = @embedFile("ergo/ergo.metal");
 pub const ergo_dspark = @embedFile("ergo/ergo_dspark.metal");
 pub const ergo_xp = @embedFile("ergo/ergo_xp.metal");
+pub const ergo_tfq5 = @embedFile("ergo/ergo_tfq5.metal");
 pub const ergo_attn = @embedFile("prefill/attention_nax.metal") ++ @embedFile("ergo/ergo_vattn.metal");
 pub const ergo_gemm = gemm_nax ++ @embedFile("ergo/ergo_gemm.metal");

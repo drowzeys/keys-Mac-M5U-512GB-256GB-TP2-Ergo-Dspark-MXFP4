@@ -8,8 +8,11 @@ pub const Tp = struct {
     // Uneven routed expert range [e0, e1) out of 256 (default 184 / 72 for 512 GB + 256 GB).
     e0: u32 = 0,
     e1: u32 = 256,
-    // Which rank owns the BF16 shared expert (default rank 1 = Mac B for 98.4% decode balance).
+    // Which rank owns the shared expert (or both when shared_tp == true for symmetric 50/50 TP=2).
     has_shared: bool = true,
+    shared_tp: bool = false,
+    s0: u32 = 0,
+    s1: u32 = 8192,
     // Uneven GQA KV-head range [kv0, kv1) out of 8 (default 6 / 2 -> 48 / 16 Q heads).
     kv0: u32 = 0,
     kv1: u32 = 8,
@@ -37,6 +40,9 @@ pub const Tp = struct {
     pub fn localDense(t: Tp) u32 {
         return t.d1 - t.d0;
     }
+    pub fn localShared(t: Tp) u32 {
+        return t.s1 - t.s0;
+    }
 };
 
 pub const Config = struct {
@@ -57,6 +63,7 @@ pub const Config = struct {
     global_attn_scale: ?f32 = null,
     rope_theta: f64 = 1_000_000.0,
     eps: f32 = 1e-12,
+    is_tfq5: bool = false,
     vocab: u32 = 262144,
     max_pos: u32 = 1048576,
     eos: [4]u32 = .{ 1, 0, 0, 0 },
@@ -81,6 +88,9 @@ pub const Config = struct {
             .e0 = 0,
             .e1 = c.experts,
             .has_shared = true,
+            .shared_tp = false,
+            .s0 = 0,
+            .s1 = c.shared_inter,
             .kv0 = 0,
             .kv1 = c.kv_heads,
             .q0 = 0,
@@ -91,13 +101,17 @@ pub const Config = struct {
             .has_head = true,
         };
         if (ranks != 2 or rank >= 2) return error.ErgoTpTwoRanksOnly;
-        const r0_exp: u32 = @intCast(envU64("ERGO_TP_EXPERTS", 176));
+        const shared_tp_on = c.is_tfq5 and (platform.c.getenv("ERGO_TP_SHARED") != null);
+        const def_exp: u64 = if (c.is_tfq5) (if (shared_tp_on) 136 else 132) else 176;
+        const r0_exp: u32 = @intCast(envU64("ERGO_TP_EXPERTS", def_exp));
         if (r0_exp == 0 or r0_exp >= c.experts) return error.BadErgoTpExperts;
         const r0_kv: u32 = @intCast(envU64("ERGO_TP_KV_HEADS", 4));
         if (r0_kv == 0 or r0_kv >= c.kv_heads) return error.BadErgoTpKvHeads;
-        const shared_rank: u32 = @intCast(envU64("ERGO_TP_SHARED_RANK", 1));
+        const def_sh: u64 = if (c.is_tfq5) 0 else 1;
+        const shared_rank: u32 = @intCast(envU64("ERGO_TP_SHARED_RANK", def_sh));
         const g = c.gqaGroups();
         const d_split: u32 = std.mem.alignForward(u32, @intCast((@as(u64, c.dense_inter) * r0_kv) / c.kv_heads), 64);
+        const s_half: u32 = c.shared_inter / 2;
         const e0: u32 = if (rank == 0) 0 else r0_exp;
         const e1: u32 = if (rank == 0) r0_exp else c.experts;
         const kv0: u32 = if (rank == 0) 0 else r0_kv;
@@ -109,7 +123,10 @@ pub const Config = struct {
             .rank = rank,
             .e0 = e0,
             .e1 = e1,
-            .has_shared = (rank == shared_rank),
+            .has_shared = if (shared_tp_on) true else (rank == shared_rank),
+            .shared_tp = shared_tp_on,
+            .s0 = if (shared_tp_on) (if (rank == 0) 0 else s_half) else 0,
+            .s1 = if (shared_tp_on) (if (rank == 0) s_half else c.shared_inter) else c.shared_inter,
             .kv0 = kv0,
             .kv1 = kv1,
             .q0 = kv0 * g,
@@ -219,5 +236,13 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Config {
             };
         } else |_| {}
     } else |_| {}
+    // Auto-detect TensorFold TFQ5 checkpoint (Ergo-TFQ-Balanced: pw_v5_tables.bin + moe_L*.tffp5)
+    const tpath = try std.fs.path.joinZ(gpa, &.{ dir, "pw_v5_tables.bin" });
+    defer gpa.free(tpath);
+    const tfd = std.c.open(tpath.ptr, .{ .ACCMODE = .RDONLY });
+    if (tfd >= 0) {
+        _ = std.c.close(tfd);
+        c.is_tfq5 = true;
+    }
     return c;
 }

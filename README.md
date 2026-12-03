@@ -1,14 +1,48 @@
-# Amazon Ergo 1.1T (MXFP4) + Ergo-dspark on two M5 Ultra Mac Studios — Champion v2.0
+# Amazon Ergo 1.1T (`Ergo-TFQ-Balanced` & `MXFP4`) + `Ergo-dspark` on two M5 Ultra Mac Studios — v3.0
 
-**512 GB + 256 GB M5 Ultra (1.2 TB/s unified memory), uneven TP=2 across four Thunderbolt 5 RDMA links, TensorFold native Metal engine — with prebuilt zero-build macOS ARM64 binaries.**
+**512 GB + 256 GB M5 Ultra (1.2 TB/s unified memory), even/balanced TP=2 across four Thunderbolt 5 RDMA links, TensorFold native Metal engine — with prebuilt zero-build macOS ARM64 binaries auto-detecting both `TensorFold/Ergo-TFQ-Balanced` (3.0 bpw TFQ5) and `Amazon-FMR/Ergo` (MXFP4).**
 
-[Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) is a 1.1-trillion-parameter Mixture-of-Experts model (64 layers, 256 experts/layer, 8 routed + 1 shared per token, ~55B active parameters, 583 GB MXFP4 on disk). This repository runs it natively across a **512 GB + 256 GB M5 Ultra Mac Studio pair** with TP-sharded [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark) speculative decoding, **no main weights stored on the 256 GB Mac's SSD** (streamed over 4× Thunderbolt 5 at ~60 s startup), and a **prebuilt ARM64 release bundle** so you can one-shot it without installing Zig or Xcode.
+This repository runs the 1.1-trillion-parameter Amazon Ergo Mixture-of-Experts model (64 layers, 256 experts/layer, 8 routed + 1 shared per token, ~55B active parameters) natively across a **512 GB + 256 GB M5 Ultra Mac Studio pair** with TP-sharded [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark) speculative decoding, **100% stock top-8 routing (zero expert pruning)**, **no main weights stored on the 256 GB Mac's SSD** (streamed over 4× Thunderbolt 5 in **36–44 s** for TFQ5), and a **prebuilt ARM64 release bundle ([`v3.0-tfq-even`](https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/tag/v3.0-tfq-even))** so you can one-shot it without installing Zig or Xcode.
 
-**To serve it, use the [OpenAI API server](#openai-api-server-stock-routing-sampling-dspark)** (`ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run serve`, prebuilt): stock routing, the model's own sampling settings and the DSpark drafter, 27–33 tok/s. A complete game Ergo wrote through it, with the prompt and the other runs for comparison, is in [`ergo/examples/alpine-line`](ergo/examples/alpine-line).
+**To serve it, use the [OpenAI API server](#openai-api-server-stock-routing-sampling-dspark)** (`ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run serve`, prebuilt): stock routing, the model's own sampling settings and the DSpark drafter. A complete game Ergo wrote through it, with the prompt and the other runs for comparison, is in [`ergo/examples/alpine-line`](ergo/examples/alpine-line).
 
 ---
 
-## Champion v2.0 Speed Summary (Full 64 Layers, Measured 2026-12-02)
+## v3.0 Speed Summary: `TensorFold/Ergo-TFQ-Balanced` Even TP=2 (Full 64 Layers, Zero Pruning, Measured 2026-12-03)
+
+Default one-shot checkpoint: **[`TensorFold/Ergo-TFQ-Balanced`](https://huggingface.co/TensorFold/Ergo-TFQ-Balanced)** (`426.4 GiB`, 3.0 bpw PWV5/TFP5 v5 Weyl-Golden-Angle trellis) with **even/balanced TP=2 (`132/124` routed experts, `4/4` GQA KV heads, `131K/131K` Q8 `lm_head`, `Q4` TP-sharded `Ergo-dspark`)**, **M5 Ultra NAX TFQ5 + Q8 dense kernels**, and **100% stock top-8 routing (zero pruning)**.
+
+### `Ergo-TFQ-Balanced` (Even TP=2) vs `Amazon-FMR/Ergo` (MXFP4) — Same Binary, Stock Top-8 Routing
+
+| Workload / Metric | **`Ergo-TFQ-Balanced` v3.0 (Even TP=2, 3.0 bpw)** | `Amazon-FMR/Ergo` v2.0 (MXFP4, Uneven TP=2) | Notes |
+|---|---:|---:|---|
+| **Disk Size (512 GB Mac)** | **`426.4 GiB`** (**-157 GiB**) | `583 GiB` | 256 GB Mac stores `0 GiB` main weights |
+| **Expert Split / Wired RAM** | **`132 / 124`** (`223.1 / 194.6 GiB`) | `174 / 82` (`383 / 191 GiB`) | Balanced split; Mac A keeps `270+ GiB` free |
+| **64L Cold Load Time (4×TB5)** | **`36.1 s` (A) / `44.0 s` (B)** | `~60–64 s` | Coalesced `.tffp5` `readParallel` streaming |
+| **Short-Prompt TTFT (87–96 tok)** | **`0.759–0.785 s`** | `0.476–0.486 s` | M5 Ultra NAX TFQ5 (`GEMM_MIN=32`) |
+| **Prefill (8K / 32K prompt)** | **`650.5 / 646.9 tok/s`** | `1,044.1 tok/s` | 2-strip NAX TFQ5 + NAX Q8 dense (`2×` vs legacy MMA) |
+| **Plain Greedy Decode (`k=8`)** | **`21.60–22.09 tok/s`** | `30.02 tok/s` | 100% stock top-8, zero pruning |
+| **Rust Code (`code_nothink`), DSpark** | **`31.05 tok/s`** (`81.6%` acc, `4.64 tok/rnd`) | `47.84 tok/s` (`73.1%` acc) | **100% bit-identical** DSpark vs plain |
+| **Python CoT (`code_chat`), DSpark** | **`23.64 tok/s`** (`72.4%` acc, `2.20 tok/rnd`) | `35.04 tok/s` (`54.8%` acc) | **100% bit-identical** DSpark vs plain |
+| **Essay Prose (`prose_chat`), DSpark** | **`22.97 tok/s`** (`71.6%` acc, `1.90 tok/rnd`) | `32.78 tok/s` (`51.9%` acc) | **100% bit-identical** DSpark vs plain |
+| **DSpark 8-tok Draft Latency** | **`7.6–8.6 ms`** (flat to `250K`) | `7.6–9.3 ms` | TP-sharded Q4 drafter + NAX ring attention |
+| **250K Context TTFT (`144/112`)** | **`501.21 s`** (`498.8 tok/s` avg) | `376.04 s` (`664.8 tok/s` avg) | `248.3 GiB` (A) / `184.2 GiB` (B) wired |
+
+### Full 64-Layer `Ergo-TFQ-Balanced` `8K → 250K` Context Sweep (`144/112` split, `chunk=4096`, Q4 TP-DSpark, Zero Pruning)
+
+| Context | TTFT | Avg Prefill | Plain Decode | DSpark Bayes Decode | Acc / Avg | `dr` / `vf` / `ab` |
+|---:|---:|---:|---:|---:|---:|---:|
+| **8K** | **`12.59 s`** | **`650.5 tok/s`** | `20.35 tok/s` | `18.54 tok/s` | `42.4%`, `2.33` | `8.0 / 116.5 / 1.4 ms` |
+| **32K** | **`50.66 s`** | **`646.9 tok/s`** | `19.63 tok/s` | `17.75 tok/s` | `41.2%`, `2.25` | `8.6 / 116.7 / 1.4 ms` |
+| **64K** | **`104.94 s`** | **`624.5 tok/s`** | `18.72 tok/s` | `19.07 tok/s` | `47.6%`, `2.63` | `8.6 / 127.6 / 1.4 ms` |
+| **128K** | `228.12 s` | `574.6 tok/s` | `17.36 tok/s` | `17.66 tok/s` | `44.9%`, `2.25` | `8.3 / 117.7 / 1.4 ms` |
+| **250K** | **`501.21 s`** | `498.8 tok/s` | `15.15 tok/s` | **`20.76 tok/s`** | **`60.6%`, `3.15`** | **`8.6 / 141.5 / 1.5 ms`** |
+
+> **Why TFQ5 decode/prefill differs from MXFP4:** `Ergo-TFQ-Balanced` shrinks the checkpoint by **157 GiB** (`426.4` vs `583 GiB`), enables a symmetric `132/124` split with `270+ GiB` free on Mac A, and loads in `36–44 s`. Because each TFQ5 weight decodes a 16-bit Weyl-Golden-Angle trellis state through a 2048-entry Gaussian LUT plus 2D FWHT-128 & Sinkhorn scaling, TFQ5 is slightly ALU/LUT-heavier per weight than MXFP4's bitwise E2M1 nibble unpack. The same binary auto-detects both checkpoints (`pw_v5_tables.bin` -> TFQ5, else MXFP4) so you can choose either with `--model-format tfq5` (default) or `--model-format mxfp4`.
+
+---
+
+## Champion v2.0 Speed Summary: `Amazon-FMR/Ergo` MXFP4 (Full 64 Layers, Measured 2026-12-02)
 
 ### Headline: stock routing (all 8 routed experts per token)
 
@@ -70,7 +104,7 @@ been measured yet.
 
 ## One-Shot Install & Run (Zero Build Needed — Prebuilt ARM64 Release)
 
-The prebuilt macOS ARM64 bundle (**[`v2.1-server`](https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/tag/v2.1-server)**, `9 MB`, SHA-256 pinned) ships `tensorfold-native` (the OpenAI API server), `tf-ergo-tp` (the benchmark driver), `ergo_shard_srv`, and `libmcdma-fabric.dylib` ready to run — **no Zig, no Xcode, no compilation required**.
+The prebuilt macOS ARM64 bundle (**[`v3.0-tfq-even`](https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/tag/v3.0-tfq-even)**, `8.9 MB`, SHA-256 pinned) ships `tensorfold-native` (the OpenAI API server), `tf-ergo-tp` (the benchmark driver), `ergo_shard_srv`, and `libmcdma-fabric.dylib` ready to run — **no Zig, no Xcode, no compilation required**. One binary auto-detects both `TensorFold/Ergo-TFQ-Balanced` (default) and `Amazon-FMR/Ergo` (MXFP4).
 
 On the **512 GB Mac Studio**:
 
@@ -78,31 +112,30 @@ On the **512 GB Mac Studio**:
 git clone https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4
 cd keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4
 
-# 1. One-shot setup + benchmark pack with stock top-8 routing (downloads prebuilt binaries, discovers TB5 RDMA links,
-#    mirrors the 6 GB drafter over TB5, writes ergo/pair.conf, runs full 64L Champion benchmark):
+# 1. One-shot setup + benchmark pack on Ergo-TFQ-Balanced (even TP=2 132/124, zero pruning / stock top-8):
 ergo/oneshot-ergo.sh --peer USER@SECOND_MAC
 
 # 1b. Or set up and start the OpenAI API server instead of the benchmark pack:
 ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run serve
 
-# 2. Other one-shot benchmarks:
-ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run sweep         # 8K -> 250K context sweep (1,044 tok/s prefill)
+# 2. Other one-shot benchmarks (add --model-format mxfp4 to use Amazon-FMR/Ergo MXFP4 instead):
+ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run sweep         # 8K -> 250K context sweep (144/112 on TFQ5)
 ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run conc          # C=1..8 concurrency benchmark
 ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run smoke         # Fast 4-layer link & kernel check
 ```
 
-Pass `--model DIR` and `--dspark DIR` if you already downloaded the Hugging Face repos (`Amazon-FMR/Ergo` and `Amazon-FMR/Ergo-dspark`). Pass `--build` if you prefer compiling from source with Zig 0.17.0. Pass `--dry-run` to inspect every step first.
+Pass `--model DIR` and `--dspark DIR` if you already downloaded the Hugging Face repos (`TensorFold/Ergo-TFQ-Balanced` or `Amazon-FMR/Ergo`, plus `Amazon-FMR/Ergo-dspark`). Pass `--build` if you prefer compiling from source with Zig 0.17.0. Pass `--dry-run` to inspect every step first.
 
 ### Manual `ergo/run_pair.sh` Recipes (After One-Shot Setup)
 
 ```bash
-# Benchmark pack, stock top-8 routing (30.0 tok/s plain / 32.8-35.0 prose and reasoning / 48 code / 1,044 tok/s prefill):
-ergo/run_pair.sh stock ERGO_BENCH_PACK=1 ERGO_MAX=256 \
+# Ergo-TFQ-Balanced even TP=2 benchmark pack (stock top-8, zero pruning — 132/124 auto-default):
+ergo/run_pair.sh tfq_even ERGO_BENCH_PACK=1 ERGO_MAX=256 \
   ERGO_DSPARK=$HOME/models/Amazon-FMR-Ergo-dspark
 
-# 8K -> 250K Context Sweep (183/73 split fits 250K KV inside 214 GiB Mac B limit):
-PROMPT=prose_chat.ids ergo/run_pair.sh sweep250k \
-  ERGO_TP_EXPERTS=183 ERGO_CTX_SWEEP=1 ERGO_CONTEXT=251000 ERGO_SWEEP_DEC=64 \
+# Ergo-TFQ-Balanced 8K -> 250K Context Sweep (144/112 split -> 184.2 GiB wired on Mac B):
+PROMPT=prose_chat.ids ergo/run_pair.sh tfq_sweep250k \
+  ERGO_TP_EXPERTS=144 ERGO_CTX_SWEEP=1 ERGO_CONTEXT=251000 ERGO_SWEEP_DEC=64 \
   ERGO_DSPARK=$HOME/models/Amazon-FMR-Ergo-dspark
 ```
 

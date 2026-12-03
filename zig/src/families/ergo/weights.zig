@@ -24,13 +24,30 @@ pub const SharedExpert = struct {
     norm: mtl.Buffer,  // f32 [hidden]
 };
 
+pub const Tfq5Moe = struct {
+    weights: mtl.Buffer,    // packed u32 words for local experts [e0..e1)
+    scales: mtl.Buffer,     // f16 scales for local experts
+    su_sv: mtl.Buffer,      // f16 su/sv equilibration vectors for local experts
+    up_descs: mtl.Buffer,   // Tfq5ExpertDesc[e_local]
+    down_descs: mtl.Buffer, // Tfq5ExpertDesc[e_local]
+    uniform_r6: bool = false,
+
+    pub fn deinit(t: Tfq5Moe) void {
+        inline for (.{ t.weights, t.scales, t.su_sv, t.up_descs, t.down_descs }) |b| b.deinit();
+    }
+    pub fn appendBuffers(t: Tfq5Moe, gpa: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer)) !void {
+        inline for (.{ t.weights, t.scales, t.su_sv, t.up_descs, t.down_descs }) |b| try list.append(gpa, b);
+    }
+};
+
 pub const Moe = struct {
     router: mtl.Buffer,       // bf16 [experts, hidden] (transposed from [hidden, experts])
     router_bias: mtl.Buffer,  // f32 [experts]
-    up_p: mtl.Buffer,         // u8 [e_local, moe_inter, hidden/2]
-    up_s: mtl.Buffer,         // u8 [e_local, moe_inter, hidden/32]
-    down_p: mtl.Buffer,       // u8 [e_local, hidden, moe_inter/2]
-    down_s: mtl.Buffer,       // u8 [e_local, hidden, moe_inter/32]
+    up_p: ?mtl.Buffer = null,         // u8 [e_local, moe_inter, hidden/2] (MXFP4)
+    up_s: ?mtl.Buffer = null,         // u8 [e_local, moe_inter, hidden/32] (MXFP4)
+    down_p: ?mtl.Buffer = null,       // u8 [e_local, hidden, moe_inter/2] (MXFP4)
+    down_s: ?mtl.Buffer = null,       // u8 [e_local, hidden, moe_inter/32] (MXFP4)
+    tfq5: ?Tfq5Moe = null,            // TFQ5 3.0 bpw routed experts (Ergo-TFQ-Balanced)
     exp_norm: mtl.Buffer,     // f32 [e_local, hidden]
     shared: ?SharedExpert,
 };
@@ -65,6 +82,7 @@ pub const Weights = struct {
     head_q8_s: ?mtl.Buffer = null,
     head_v0: u32 = 0,
     head_v1: u32 = 0,
+    tfq5_lut: ?mtl.Buffer = null,
     layers: []Layer,
     resident_bytes: usize = 0,
 
@@ -74,6 +92,7 @@ pub const Weights = struct {
         if (w.head) |b| b.deinit();
         if (w.head_q8_w) |b| b.deinit();
         if (w.head_q8_s) |b| b.deinit();
+        if (w.tfq5_lut) |b| b.deinit();
         for (w.layers) |l| {
             inline for (.{ l.attn_norm, l.post_attn_norm, l.attn_gates, l.ffn_norm, l.post_ffn_norm, l.ffn_gates, l.q_norm, l.k_norm, l.wqkv, l.wo }) |b| b.deinit();
             switch (l.ffn) {
@@ -82,7 +101,12 @@ pub const Weights = struct {
                     d.down.deinit();
                 },
                 .moe => |m| {
-                    inline for (.{ m.router, m.router_bias, m.up_p, m.up_s, m.down_p, m.down_s, m.exp_norm }) |b| b.deinit();
+                    inline for (.{ m.router, m.router_bias, m.exp_norm }) |b| b.deinit();
+                    if (m.up_p) |b| b.deinit();
+                    if (m.up_s) |b| b.deinit();
+                    if (m.down_p) |b| b.deinit();
+                    if (m.down_s) |b| b.deinit();
+                    if (m.tfq5) |tq| tq.deinit();
                     if (m.shared) |sh| {
                         sh.up.deinit();
                         sh.down.deinit();
@@ -100,6 +124,7 @@ pub const Weights = struct {
         if (w.head) |b| try list.append(gpa, b);
         if (w.head_q8_w) |b| try list.append(gpa, b);
         if (w.head_q8_s) |b| try list.append(gpa, b);
+        if (w.tfq5_lut) |b| try list.append(gpa, b);
         for (w.layers) |l| {
             inline for (.{ l.attn_norm, l.post_attn_norm, l.attn_gates, l.ffn_norm, l.post_ffn_norm, l.ffn_gates, l.q_norm, l.k_norm, l.wqkv, l.wo }) |b| try list.append(gpa, b);
             switch (l.ffn) {
@@ -108,7 +133,12 @@ pub const Weights = struct {
                     try list.append(gpa, d.down);
                 },
                 .moe => |m| {
-                    inline for (.{ m.router, m.router_bias, m.up_p, m.up_s, m.down_p, m.down_s, m.exp_norm }) |b| try list.append(gpa, b);
+                    inline for (.{ m.router, m.router_bias, m.exp_norm }) |b| try list.append(gpa, b);
+                    if (m.up_p) |b| try list.append(gpa, b);
+                    if (m.up_s) |b| try list.append(gpa, b);
+                    if (m.down_p) |b| try list.append(gpa, b);
+                    if (m.down_s) |b| try list.append(gpa, b);
+                    if (m.tfq5) |tq| try tq.appendBuffers(gpa, list);
                     if (m.shared) |sh| {
                         try list.append(gpa, sh.up);
                         try list.append(gpa, sh.down);
@@ -271,7 +301,7 @@ const ShardHandle = struct {
     entries: st.Header = undefined,
     arena: std.heap.ArenaAllocator = undefined,
 
-    fn open(gpa: std.mem.Allocator, dir: []const u8, basename: []const u8, remote: ?*RemotePool) !ShardHandle {
+    fn openRaw(gpa: std.mem.Allocator, dir: []const u8, basename: []const u8, remote: ?*RemotePool) !ShardHandle {
         var sh = ShardHandle{ .remote = remote, .arena = std.heap.ArenaAllocator.init(gpa) };
         errdefer sh.deinit();
         if (remote) |rp| {
@@ -289,6 +319,12 @@ const ShardHandle = struct {
             if (std.c.fstat(fd, &stat_buf) < 0) return error.FstatFailed;
             sh.file_size = @intCast(stat_buf.size);
         }
+        return sh;
+    }
+
+    fn open(gpa: std.mem.Allocator, dir: []const u8, basename: []const u8, remote: ?*RemotePool) !ShardHandle {
+        var sh = try openRaw(gpa, dir, basename, remote);
+        errdefer sh.deinit();
         var head: [8]u8 = undefined;
         try sh.readExact(0, &head);
         const hlen = try st.headerSize(std.mem.readInt(u64, &head, .little), @intCast(sh.file_size));
@@ -606,7 +642,7 @@ fn loadHeadQ8Slice(gpa: std.mem.Allocator, device: mtl.Device, sh: *const ShardH
 
 
 const PackedQ8 = struct { buf: mtl.Buffer, s_off: usize };
-fn quantizeCpuPackedQ8(device: mtl.Device, src_u16: [*]const u16, n: usize, k: usize, transposed: bool, total_bytes: *usize) !PackedQ8 {
+fn quantizeCpuPackedQ8(device: mtl.Device, src_u16: [*]const u16, n: usize, k: usize, transposed: bool, src_stride: usize, col_off: usize, total_bytes: *usize) !PackedQ8 {
     const groups = k >> 5;
     const s_off = std.mem.alignForward(usize, n * k, 64);
     const total = s_off + n * groups * 2;
@@ -620,7 +656,8 @@ fn quantizeCpuPackedQ8(device: mtl.Device, src_u16: [*]const u16, n: usize, k: u
         ds: [*]f16,
         n0: usize,
         n1: usize,
-        n_tot: usize,
+        src_stride: usize,
+        col_off: usize,
         k: usize,
         tr: bool,
         fn run(ctx: *@This()) void {
@@ -642,7 +679,7 @@ fn quantizeCpuPackedQ8(device: mtl.Device, src_u16: [*]const u16, n: usize, k: u
                         }
                     } else {
                         for (0..32) |j| {
-                            const v: f32 = @bitCast(@as(u32, ctx.src[(base_k + j) * ctx.n_tot + r]) << 16);
+                            const v: f32 = @bitCast(@as(u32, ctx.src[(base_k + j) * ctx.src_stride + (ctx.col_off + r)]) << 16);
                             vals[j] = v;
                             const av = @abs(v);
                             if (av > amax) amax = av;
@@ -667,7 +704,7 @@ fn quantizeCpuPackedQ8(device: mtl.Device, src_u16: [*]const u16, n: usize, k: u
         const a0 = ti * step;
         const a1 = @min(n, a0 + step);
         if (a0 < a1) {
-            ctxs[ti] = .{ .src = src_u16, .dw = dst_w, .ds = dst_s, .n0 = a0, .n1 = a1, .n_tot = n, .k = k, .tr = transposed };
+            ctxs[ti] = .{ .src = src_u16, .dw = dst_w, .ds = dst_s, .n0 = a0, .n1 = a1, .src_stride = src_stride, .col_off = col_off, .k = k, .tr = transposed };
             ths[ti] = try std.Thread.spawn(.{}, Ctx.run, .{&ctxs[ti]});
         }
     }
@@ -690,7 +727,7 @@ fn loadWqkvPackedQ8(device: mtl.Device, sh: *const ShardHandle, name: []const u8
     try sh.readParallel(base + (@as(usize, c.heads) * hd + @as(usize, tp.kv0) * hd) * h * 2, cpu_tmp[q_len .. q_len + kv_len]);
     try sh.readParallel(base + (@as(usize, c.heads + c.kv_heads) * hd + @as(usize, tp.kv0) * hd) * h * 2, cpu_tmp[q_len + kv_len .. q_len + 2 * kv_len]);
     const src_u16: [*]const u16 = @ptrCast(@alignCast(cpu_tmp.ptr));
-    return try quantizeCpuPackedQ8(device, src_u16, total_rows, h, false, total_bytes);
+    return try quantizeCpuPackedQ8(device, src_u16, total_rows, h, false, h, 0, total_bytes);
 }
 
 fn loadColSlicedPackedQ8(gpa: std.mem.Allocator, device: mtl.Device, sh: *const ShardHandle, name: []const u8, out_rows: usize, full_k: usize, k0: usize, k1: usize, cpu_tmp: []u8, total_bytes: *usize) !PackedQ8 {
@@ -711,20 +748,364 @@ fn loadColSlicedPackedQ8(gpa: std.mem.Allocator, device: mtl.Device, sh: *const 
             r += rn;
         }
     }
-    return try quantizeCpuPackedQ8(device, dst_u16, out_rows, lk, false, total_bytes);
+    return try quantizeCpuPackedQ8(device, dst_u16, out_rows, lk, false, lk, 0, total_bytes);
 }
 
-fn loadTransposedPackedQ8(device: mtl.Device, sh: *const ShardHandle, name: []const u8, k_in: usize, n_out: usize, cpu_tmp: []u8, total_bytes: *usize) !PackedQ8 {
+fn loadTransposedColSlicedPackedQ8(device: mtl.Device, sh: *const ShardHandle, name: []const u8, k_in: usize, full_n_out: usize, col0: usize, col1: usize, cpu_tmp: []u8, total_bytes: *usize) !PackedQ8 {
     const e = try sh.entry(name);
-    const nbytes = k_in * n_out * 2;
+    const nbytes = k_in * full_n_out * 2;
     if (e.end - e.begin != nbytes) return error.BadSharedShape;
     try sh.readParallel(sh.data_start + e.begin, cpu_tmp[0..nbytes]);
     const src_u16: [*]const u16 = @ptrCast(@alignCast(cpu_tmp.ptr));
-    return try quantizeCpuPackedQ8(device, src_u16, n_out, k_in, true, total_bytes);
+    return try quantizeCpuPackedQ8(device, src_u16, col1 - col0, k_in, true, full_n_out, col0, total_bytes);
+}
+
+fn loadTransposedRowSlicedPackedQ8(device: mtl.Device, sh: *const ShardHandle, name: []const u8, full_k_in: usize, row0: usize, row1: usize, n_out: usize, cpu_tmp: []u8, total_bytes: *usize) !PackedQ8 {
+    const e = try sh.entry(name);
+    if (e.end - e.begin != full_k_in * n_out * 2) return error.BadSharedShape;
+    const lk = row1 - row0;
+    const rbytes = lk * n_out * 2;
+    try sh.readParallel(sh.data_start + e.begin + row0 * n_out * 2, cpu_tmp[0..rbytes]);
+    const src_u16: [*]const u16 = @ptrCast(@alignCast(cpu_tmp.ptr));
+    return try quantizeCpuPackedQ8(device, src_u16, n_out, lk, true, n_out, 0, total_bytes);
+}
+
+fn loadTransposedSlicedBf16(gpa: std.mem.Allocator, device: mtl.Device, sh: *const ShardHandle, name: []const u8, full_k_in: usize, full_n_out: usize, row0: usize, row1: usize, col0: usize, col1: usize, total_bytes: *usize) !mtl.Buffer {
+    const lk = row1 - row0;
+    const ln = col1 - col0;
+    if (row0 == 0 and row1 == full_k_in and col0 == 0 and col1 == full_n_out) {
+        return try loadTransposedBf16(gpa, device, sh, name, full_k_in, full_n_out, total_bytes);
+    }
+    const e = try sh.entry(name);
+    if (e.end - e.begin != full_k_in * full_n_out * 2) return error.BadSharedShape;
+    const raw = try gpa.alloc(u16, lk * full_n_out);
+    defer gpa.free(raw);
+    try sh.readParallel(sh.data_start + e.begin + row0 * full_n_out * 2, std.mem.sliceAsBytes(raw));
+    const nbytes = ln * lk * 2;
+    const buf = try device.buffer(nbytes, opt_shared);
+    errdefer buf.deinit();
+    const d = buf.slice(u16, ln * lk);
+    for (0..lk) |k| {
+        for (0..ln) |n| d[n * lk + k] = raw[k * full_n_out + (col0 + n)];
+    }
+    total_bytes.* += nbytes;
+    return buf;
+}
+
+// --- TensorFold TFQ5 (PWV5 + TFP5 v5) loader for Ergo-TFQ-Balanced ---
+const Tfp5Header = extern struct {
+    magic: u32,
+    version: u32,
+    num_tensors: u32,
+    flags: u32,
+    off_meta: u64,
+    off_scales: u64,
+    off_su_sv: u64,
+    off_weights: u64,
+    total_scale_halfs: u64,
+    total_weight_words: u64,
+};
+
+const Tfp5TensorMeta = extern struct {
+    name: [56]u8,
+    R: u32,
+    C: u32,
+    orig_R: u32,
+    orig_C: u32,
+    rate_x2: u32,
+    flags: u32,
+    sc_off: u32,
+    su_off: u32,
+    sv_off: u32,
+    snr_db: f32,
+    word_off: u64,
+    word_count: u64,
+    weight_xxh64: u64,
+    block_meta_off: u64,
+
+    fn nameSlice(self: *const Tfp5TensorMeta) []const u8 {
+        const end = std.mem.indexOfScalar(u8, &self.name, 0) orelse self.name.len;
+        return self.name[0..end];
+    }
+    fn hasSu(self: *const Tfp5TensorMeta) bool {
+        return (self.flags & 1) != 0 and self.su_off != 0xFFFFFFFF;
+    }
+    fn hasSv(self: *const Tfp5TensorMeta) bool {
+        return (self.flags & 2) != 0 and self.sv_off != 0xFFFFFFFF;
+    }
+};
+
+const Tfq5ExpertDesc = extern struct {
+    word_off: u64 = 0,
+    sc_off: u32 = 0,
+    su_off: u32 = 0xFFFFFFFF,
+    sv_off: u32 = 0xFFFFFFFF,
+    rate_x2: u32 = 6,
+    flags: u32 = 0,
+    rb_rates_off: u32 = 0,
+    rb_woffs_off: u32 = 0,
+    pad0: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Tfp5Header) != 64) @compileError("Tfp5Header must be 64 bytes");
+    if (@sizeOf(Tfp5TensorMeta) != 128) @compileError("Tfp5TensorMeta must be 128 bytes");
+    if (@sizeOf(Tfq5ExpertDesc) != 40) @compileError("Tfq5ExpertDesc must be 40 bytes");
+}
+
+fn loadTfq5Lut(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const u8, total_bytes: *usize) !mtl.Buffer {
+    const path = try std.fs.path.join(gpa, &.{ dir, "pw_v5_tables.bin" });
+    defer gpa.free(path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(65536));
+    defer gpa.free(bytes);
+    if (bytes.len < 64 + 4096) return error.Tfq5InvalidTables;
+    const magic = std.mem.readInt(u32, bytes[0..4], .little);
+    const ver = std.mem.readInt(u32, bytes[4..8], .little);
+    if (magic != 0x35565750 or ver != 5) return error.Tfq5InvalidTables;
+    const buf = try device.buffer(4096, opt_shared);
+    @memcpy(buf.contents()[0..4096], bytes[64 .. 64 + 4096]);
+    total_bytes.* += 4096;
+    return buf;
+}
+
+const IndexShardCache = struct {
+    gpa: std.mem.Allocator,
+    dir: []const u8,
+    remote: ?*RemotePool,
+    arena: std.heap.ArenaAllocator,
+    weight_map: std.StringHashMapUnmanaged([]const u8) = .empty,
+    shards: std.StringHashMapUnmanaged(*ShardHandle) = .empty,
+
+    fn init(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, remote: ?*RemotePool) !IndexShardCache {
+        var sc = IndexShardCache{
+            .gpa = gpa,
+            .dir = dir,
+            .remote = remote,
+            .arena = std.heap.ArenaAllocator.init(gpa),
+        };
+        errdefer sc.deinit();
+        const path = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
+        defer gpa.free(path);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20));
+        defer gpa.free(bytes);
+        var doc = try std.json.parseFromSlice(std.json.Value, sc.arena.allocator(), bytes, .{});
+        _ = &doc;
+        if (doc.value != .object) return error.BadIndexJson;
+        const wm = doc.value.object.get("weight_map") orelse return error.BadIndexJson;
+        if (wm != .object) return error.BadIndexJson;
+        var it = wm.object.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.* == .string) {
+                try sc.weight_map.put(sc.arena.allocator(), kv.key_ptr.*, kv.value_ptr.*.string);
+            }
+        }
+        return sc;
+    }
+
+    fn deinit(sc: *IndexShardCache) void {
+        var it = sc.shards.valueIterator();
+        while (it.next()) |sp| {
+            sp.*.deinit();
+            sc.gpa.destroy(sp.*);
+        }
+        sc.shards.deinit(sc.gpa);
+        sc.arena.deinit();
+    }
+
+    fn shardFor(sc: *IndexShardCache, tensor_name: []const u8) !*const ShardHandle {
+        const fname = sc.weight_map.get(tensor_name) orelse {
+            std.log.err("ergo tfq5: missing tensor {s} in index.json", .{tensor_name});
+            return error.MissingTensor;
+        };
+        if (sc.shards.get(fname)) |existing| return existing;
+        const sp = try sc.gpa.create(ShardHandle);
+        errdefer sc.gpa.destroy(sp);
+        sp.* = try ShardHandle.open(sc.gpa, sc.dir, fname, sc.remote);
+        try sc.shards.put(sc.gpa, fname, sp);
+        return sp;
+    }
+};
+
+fn parseTfq5ExpertName(raw: []const u8) ?struct { eid: u32, is_up: bool } {
+    if (raw.len < 5 or raw[0] != 'e') return null;
+    const dot = std.mem.indexOfScalar(u8, raw, '.') orelse return null;
+    const eid = std.fmt.parseInt(u32, raw[1..dot], 10) catch return null;
+    const suf = raw[dot + 1 ..];
+    if (std.mem.eql(u8, suf, "up") or std.mem.eql(u8, suf, "up_proj")) return .{ .eid = eid, .is_up = true };
+    if (std.mem.eql(u8, suf, "down") or std.mem.eql(u8, suf, "down_proj")) return .{ .eid = eid, .is_up = false };
+    return null;
+}
+
+fn loadTfq5MoeLayer(
+    gpa: std.mem.Allocator,
+    device: mtl.Device,
+    dir: []const u8,
+    layer_idx: usize,
+    e0: usize,
+    el: usize,
+    remote: ?*RemotePool,
+    total_bytes: *usize,
+) !Tfq5Moe {
+    var sb: [64]u8 = undefined;
+    const fname = try std.fmt.bufPrint(&sb, "moe_L{d:0>2}.tffp5", .{layer_idx});
+    var raw = try ShardHandle.openRaw(gpa, dir, fname, remote);
+    defer raw.deinit();
+
+    var hdr: Tfp5Header = undefined;
+    try raw.readExact(0, std.mem.asBytes(&hdr));
+    if (hdr.magic != 0x35504654 or hdr.version != 5) return error.Tfq5BadHeader;
+
+    const metas = try gpa.alloc(Tfp5TensorMeta, hdr.num_tensors);
+    defer gpa.free(metas);
+    try raw.readExact(hdr.off_meta, std.mem.sliceAsBytes(metas));
+
+    const Sel = struct {
+        meta_idx: usize,
+        local_e: usize,
+        is_up: bool,
+        word_off: u64,
+        word_count: u64,
+        sc_off: u32,
+        sc_count: u32,
+    };
+    var sels: std.ArrayList(Sel) = .empty;
+    defer sels.deinit(gpa);
+    try sels.ensureTotalCapacity(gpa, el * 2);
+
+    var tot_words: u64 = 0;
+    var tot_scales: u64 = 0;
+    var tot_susv: u64 = 0;
+    var all_r6: bool = true;
+    for (metas, 0..) |*m, mi| {
+        const p = parseTfq5ExpertName(m.nameSlice()) orelse continue;
+        if (p.eid < e0 or p.eid >= e0 + el) continue;
+        if ((m.flags & 4) != 0) return error.Tfq5PerRowblkNotSupported;
+        if (m.rate_x2 != 6) all_r6 = false;
+        const sc_cnt: u32 = (m.R / 128) * (m.C / 128);
+        try sels.append(gpa, .{
+            .meta_idx = mi,
+            .local_e = p.eid - e0,
+            .is_up = p.is_up,
+            .word_off = m.word_off,
+            .word_count = m.word_count,
+            .sc_off = m.sc_off,
+            .sc_count = sc_cnt,
+        });
+        tot_words += m.word_count;
+        tot_scales += sc_cnt;
+        if (m.hasSu()) tot_susv += m.C;
+        if (m.hasSv()) tot_susv += m.R;
+    }
+    if (sels.items.len != el * 2) return error.Tfq5MissingExperts;
+
+    const w_bytes: usize = @intCast(tot_words * 4);
+    const sc_bytes: usize = @intCast(tot_scales * 2);
+    const sv_bytes: usize = @intCast(@max(tot_susv * 2, 64));
+    const desc_bytes: usize = el * @sizeOf(Tfq5ExpertDesc);
+
+    const w_buf = try device.buffer(@max(w_bytes, 64), opt_shared);
+    errdefer w_buf.deinit();
+    const sc_buf = try device.buffer(@max(sc_bytes, 64), opt_shared);
+    errdefer sc_buf.deinit();
+    const sv_buf = try device.buffer(sv_bytes, opt_shared);
+    errdefer sv_buf.deinit();
+    const up_d_buf = try device.buffer(@max(desc_bytes, 64), opt_shared);
+    errdefer up_d_buf.deinit();
+    const dn_d_buf = try device.buffer(@max(desc_bytes, 64), opt_shared);
+    errdefer dn_d_buf.deinit();
+
+    const up_descs = up_d_buf.slice(Tfq5ExpertDesc, el);
+    const dn_descs = dn_d_buf.slice(Tfq5ExpertDesc, el);
+    @memset(up_descs, .{});
+    @memset(dn_descs, .{});
+
+    // 1. Coalesced streaming of weights sorted by file offset (typically 1 single readParallel per layer!)
+    std.mem.sort(Sel, sels.items, {}, struct {
+        fn lt(_: void, a: Sel, b: Sel) bool {
+            return a.word_off < b.word_off;
+        }
+    }.lt);
+    var dst_w_word: u64 = 0;
+    var si: usize = 0;
+    while (si < sels.items.len) {
+        const span_file_word = sels.items[si].word_off;
+        const span_dst_word = dst_w_word;
+        var span_words: u64 = 0;
+        var sj = si;
+        while (sj < sels.items.len and sels.items[sj].word_off == span_file_word + span_words) : (sj += 1) {
+            const it = sels.items[sj];
+            const d_ptr = if (it.is_up) &up_descs[it.local_e] else &dn_descs[it.local_e];
+            d_ptr.word_off = dst_w_word;
+            d_ptr.rate_x2 = metas[it.meta_idx].rate_x2;
+            d_ptr.flags = metas[it.meta_idx].flags;
+            dst_w_word += it.word_count;
+            span_words += it.word_count;
+        }
+        try raw.readParallel(hdr.off_weights + span_file_word * 4, w_buf.contents()[@intCast(span_dst_word * 4) .. @intCast((span_dst_word + span_words) * 4)]);
+        si = sj;
+    }
+
+    // 2. Coalesced streaming of scales sorted by sc_off
+    std.mem.sort(Sel, sels.items, {}, struct {
+        fn lt(_: void, a: Sel, b: Sel) bool {
+            return a.sc_off < b.sc_off;
+        }
+    }.lt);
+    var dst_sc: u32 = 0;
+    si = 0;
+    while (si < sels.items.len) {
+        const span_file_sc = sels.items[si].sc_off;
+        const span_dst_sc = dst_sc;
+        var span_cnt: u32 = 0;
+        var sj = si;
+        while (sj < sels.items.len and sels.items[sj].sc_off == span_file_sc + span_cnt) : (sj += 1) {
+            const it = sels.items[sj];
+            const d_ptr = if (it.is_up) &up_descs[it.local_e] else &dn_descs[it.local_e];
+            d_ptr.sc_off = dst_sc;
+            dst_sc += it.sc_count;
+            span_cnt += it.sc_count;
+        }
+        try raw.readParallel(hdr.off_scales + @as(u64, span_file_sc) * 2, sc_buf.contents()[@as(usize, span_dst_sc) * 2 .. @as(usize, span_dst_sc + span_cnt) * 2]);
+        si = sj;
+    }
+
+    // 3. Copy local su/sv vectors (full layer su_sv is only ~12 MiB -> single fast read + pack local!)
+    const full_susv_bytes: usize = @intCast(hdr.off_weights - hdr.off_su_sv);
+    if (tot_susv > 0 and full_susv_bytes > 0) {
+        const tmp_sv = try gpa.alloc(u8, full_susv_bytes);
+        defer gpa.free(tmp_sv);
+        try raw.readParallel(hdr.off_su_sv, tmp_sv);
+        var dst_sv_h: u32 = 0;
+        for (sels.items) |it| {
+            const m = &metas[it.meta_idx];
+            const d_ptr = if (it.is_up) &up_descs[it.local_e] else &dn_descs[it.local_e];
+            if (m.hasSu()) {
+                const nb = @as(usize, m.C) * 2;
+                @memcpy(sv_buf.contents()[@as(usize, dst_sv_h) * 2 ..][0..nb], tmp_sv[@as(usize, m.su_off) * 2 ..][0..nb]);
+                d_ptr.su_off = dst_sv_h;
+                dst_sv_h += m.C;
+            }
+            if (m.hasSv()) {
+                const nb = @as(usize, m.R) * 2;
+                @memcpy(sv_buf.contents()[@as(usize, dst_sv_h) * 2 ..][0..nb], tmp_sv[@as(usize, m.sv_off) * 2 ..][0..nb]);
+                d_ptr.sv_off = dst_sv_h;
+                dst_sv_h += m.R;
+            }
+        }
+    }
+
+    total_bytes.* += w_bytes + sc_bytes + sv_bytes + desc_bytes * 2;
+    return .{
+        .weights = w_buf,
+        .scales = sc_buf,
+        .su_sv = sv_buf,
+        .up_descs = up_d_buf,
+        .down_descs = dn_d_buf,
+        .uniform_r6 = all_r6,
+    };
 }
 
 pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const u8, c: *const cfg.Config, tp: cfg.Tp, max_layers: ?u32) !Weights {
-    _ = io;
     const n_layers: usize = @min(@as(usize, max_layers orelse c.layers), @as(usize, c.layers));
     const remote_spec = platform.c.getenv("ERGO_REMOTE_SHARDS") orelse platform.c.getenv("GLM_AX_REMOTE_SHARDS");
     var remote_pool: ?RemotePool = if (remote_spec) |s| RemotePool.parse(std.mem.span(s)) else null;
@@ -734,12 +1115,22 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
 
     var total_bytes: usize = 0;
 
-    // Shard 1: embed, norm, head
-    var sh1 = try ShardHandle.open(gpa, dir, "model-00001-of-00065.safetensors", rp_ptr);
-    defer sh1.deinit();
-    const embed = if (tp.has_embed) try sh1.loadFull(device, "tok_embeddings.weight", &total_bytes) else null;
+    var idx_cache: ?IndexShardCache = if (c.is_tfq5) try IndexShardCache.init(gpa, io, dir, rp_ptr) else null;
+    defer if (idx_cache) |*ic| ic.deinit();
+    const tfq5_lut: ?mtl.Buffer = if (c.is_tfq5) try loadTfq5Lut(gpa, io, device, dir, &total_bytes) else null;
+    errdefer if (tfq5_lut) |b| b.deinit();
+    if (c.is_tfq5) std.log.info("ergo weights: TFQ5 mode active (Ergo-TFQ-Balanced, experts [{d},{d}), shared=[{d},{d}) tp={})", .{ tp.e0, tp.e1, tp.s0, tp.s1, tp.shared_tp });
+
+    var sh1_mxfp4: ?ShardHandle = if (!c.is_tfq5) try ShardHandle.open(gpa, dir, "model-00001-of-00065.safetensors", rp_ptr) else null;
+    defer if (sh1_mxfp4) |*s| s.deinit();
+
+    const sh_emb: *const ShardHandle = if (idx_cache) |*ic| try ic.shardFor("tok_embeddings.weight") else &sh1_mxfp4.?;
+    const sh_norm: *const ShardHandle = if (idx_cache) |*ic| try ic.shardFor("norm.weight") else &sh1_mxfp4.?;
+    const sh_head: *const ShardHandle = if (idx_cache) |*ic| try ic.shardFor("output.weight") else &sh1_mxfp4.?;
+
+    const embed = if (tp.has_embed) try sh_emb.loadFull(device, "tok_embeddings.weight", &total_bytes) else null;
     errdefer if (embed) |b| b.deinit();
-    const norm = try sh1.loadFull(device, "norm.weight", &total_bytes);
+    const norm = try sh_norm.loadFull(device, "norm.weight", &total_bytes);
     errdefer norm.deinit();
     const want_head = (n_layers == c.layers or platform.c.getenv("ERGO_LOAD_HEAD") != null);
     const use_tp_head_q8 = want_head and tp.on() and platform.c.getenv("ERGO_NO_TP_HEAD") == null;
@@ -752,13 +1143,12 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
         const half_v: u32 = c.vocab / 2;
         head_v0 = if (tp.rank == 0) 0 else half_v;
         head_v1 = if (tp.rank == 0) half_v else c.vocab;
-        const hq = try loadHeadQ8Slice(gpa, device, &sh1, head_v0, head_v1, c.hidden, &total_bytes);
+        const hq = try loadHeadQ8Slice(gpa, device, sh_head, head_v0, head_v1, c.hidden, &total_bytes);
         head_q8_w = hq.w;
         head_q8_s = hq.s;
-        // ERGO_HEAD_CHECK: the stored head too, to compare the halves' logits against
-        if (tp.has_head and platform.c.getenv("ERGO_HEAD_CHECK") != null) head = try sh1.loadFull(device, "output.weight", &total_bytes);
+        if (tp.has_head and platform.c.getenv("ERGO_HEAD_CHECK") != null) head = try sh_head.loadFull(device, "output.weight", &total_bytes);
     } else if (tp.has_head and want_head) {
-        head = try sh1.loadFull(device, "output.weight", &total_bytes);
+        head = try sh_head.loadFull(device, "output.weight", &total_bytes);
     }
     errdefer if (head) |b| b.deinit();
     errdefer if (head_q8_w) |b| b.deinit();
@@ -767,7 +1157,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
     const layers = try gpa.alloc(Layer, n_layers);
     var loaded: usize = 0;
     errdefer {
-        var tmp = Weights{ .gpa = gpa, .embed = embed, .norm = norm, .head = head, .layers = layers[0..loaded] };
+        var tmp = Weights{ .gpa = gpa, .embed = embed, .norm = norm, .head = head, .tfq5_lut = tfq5_lut, .layers = layers[0..loaded] };
         tmp.deinit();
         gpa.free(layers);
     }
@@ -784,101 +1174,120 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
     const cpu_q8_tmp: []u8 = if (use_q8_attn or use_q8_shared) try gpa.alloc(u8, @max(@as(usize, c.shared_inter), (@as(usize, tp.localQ()) + 2 * @as(usize, tp.localKv())) * hd) * h * 2) else &.{};
     defer if (cpu_q8_tmp.len > 0) gpa.free(cpu_q8_tmp);
     for (0..n_layers) |i| {
-        const sname = try std.fmt.bufPrint(&sb, "model-{d:0>5}-of-00065.safetensors", .{i + 2});
-        var sh = try ShardHandle.open(gpa, dir, sname, rp_ptr);
-        defer sh.deinit();
+        var sh_layer: ?ShardHandle = if (!c.is_tfq5) try ShardHandle.open(gpa, dir, try std.fmt.bufPrint(&sb, "model-{d:0>5}-of-00065.safetensors", .{i + 2}), rp_ptr) else null;
+        defer if (sh_layer) |*s| s.deinit();
+        const getSh = struct {
+            fn f(ic: *?IndexShardCache, sl: *const ?ShardHandle, nm: []const u8) !*const ShardHandle {
+                if (ic.*) |*cache| return try cache.shardFor(nm);
+                return &sl.*.?;
+            }
+        }.f;
 
         const k_an = try std.fmt.bufPrint(&nb, "layers.{d}.attention_norm.weight", .{i});
-        const attn_norm = try sh.loadFull(device, k_an, &total_bytes);
+        const attn_norm = try (try getSh(&idx_cache, &sh_layer, k_an)).loadFull(device, k_an, &total_bytes);
         const k_pan = try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_norm.weight", .{i});
-        const post_attn_norm = try sh.loadFull(device, k_pan, &total_bytes);
+        const post_attn_norm = try (try getSh(&idx_cache, &sh_layer, k_pan)).loadFull(device, k_pan, &total_bytes);
         const k_pag = try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_residual.scale", .{i});
-        const attn_gates = try buildResidualGates(gpa, device, &sh, k_pag, h, &total_bytes);
+        const attn_gates = try buildResidualGates(gpa, device, try getSh(&idx_cache, &sh_layer, k_pag), k_pag, h, &total_bytes);
         const k_fn = try std.fmt.bufPrint(&nb, "layers.{d}.ffn_norm.weight", .{i});
-        const ffn_norm = try sh.loadFull(device, k_fn, &total_bytes);
+        const ffn_norm = try (try getSh(&idx_cache, &sh_layer, k_fn)).loadFull(device, k_fn, &total_bytes);
         const k_pfn = try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_norm.weight", .{i});
-        const post_ffn_norm = try sh.loadFull(device, k_pfn, &total_bytes);
+        const post_ffn_norm = try (try getSh(&idx_cache, &sh_layer, k_pfn)).loadFull(device, k_pfn, &total_bytes);
         const k_pfg = try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_residual.scale", .{i});
-        const ffn_gates = try buildResidualGates(gpa, device, &sh, k_pfg, h, &total_bytes);
+        const ffn_gates = try buildResidualGates(gpa, device, try getSh(&idx_cache, &sh_layer, k_pfg), k_pfg, h, &total_bytes);
         const k_qn = try std.fmt.bufPrint(&nb, "layers.{d}.attention.q_norm.weight", .{i});
-        const q_norm = try sh.loadFull(device, k_qn, &total_bytes);
+        const q_norm = try (try getSh(&idx_cache, &sh_layer, k_qn)).loadFull(device, k_qn, &total_bytes);
         const k_kn = try std.fmt.bufPrint(&nb, "layers.{d}.attention.k_norm.weight", .{i});
-        const k_norm = try sh.loadFull(device, k_kn, &total_bytes);
+        const k_norm = try (try getSh(&idx_cache, &sh_layer, k_kn)).loadFull(device, k_kn, &total_bytes);
 
         const k_wqkv = try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv.weight", .{i});
+        const sh_wqkv = try getSh(&idx_cache, &sh_layer, k_wqkv);
         var wqkv: mtl.Buffer = undefined;
         var wqkv_s_off: usize = 0;
         if (use_q8_attn) {
-            const qm = try loadWqkvPackedQ8(device, &sh, k_wqkv, c, tp, cpu_q8_tmp, &total_bytes);
+            const qm = try loadWqkvPackedQ8(device, sh_wqkv, k_wqkv, c, tp, cpu_q8_tmp, &total_bytes);
             wqkv = qm.buf;
             wqkv_s_off = qm.s_off;
         } else {
-            wqkv = try loadWqkvSliced(device, &sh, k_wqkv, c, tp, &total_bytes);
+            wqkv = try loadWqkvSliced(device, sh_wqkv, k_wqkv, c, tp, &total_bytes);
         }
         const k_wo = try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo.weight", .{i});
+        const sh_wo = try getSh(&idx_cache, &sh_layer, k_wo);
         var wo: mtl.Buffer = undefined;
         var wo_s_off: usize = 0;
         if (use_q8_attn) {
-            const qm = try loadColSlicedPackedQ8(gpa, device, &sh, k_wo, h, @as(usize, c.heads) * hd, @as(usize, tp.q0) * hd, @as(usize, tp.q1) * hd, cpu_q8_tmp, &total_bytes);
+            const qm = try loadColSlicedPackedQ8(gpa, device, sh_wo, k_wo, h, @as(usize, c.heads) * hd, @as(usize, tp.q0) * hd, @as(usize, tp.q1) * hd, cpu_q8_tmp, &total_bytes);
             wo = qm.buf;
             wo_s_off = qm.s_off;
         } else {
-            wo = try loadColSlicedBf16(gpa, device, &sh, k_wo, h, @as(usize, c.heads) * hd, @as(usize, tp.q0) * hd, @as(usize, tp.q1) * hd, &total_bytes);
+            wo = try loadColSlicedBf16(gpa, device, sh_wo, k_wo, h, @as(usize, c.heads) * hd, @as(usize, tp.q0) * hd, @as(usize, tp.q1) * hd, &total_bytes);
         }
 
         const ffn: Ffn = if (c.isDense(i)) blk: {
             const k_up = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up.weight", .{i});
-            const up = try sh.loadSlice(device, k_up, @as(usize, tp.d0) * h * 2, @as(usize, tp.localDense()) * h * 2, &total_bytes);
+            const up = try (try getSh(&idx_cache, &sh_layer, k_up)).loadSlice(device, k_up, @as(usize, tp.d0) * h * 2, @as(usize, tp.localDense()) * h * 2, &total_bytes);
             const k_dn = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down.weight", .{i});
-            const down = try loadColSlicedBf16(gpa, device, &sh, k_dn, h, c.dense_inter, tp.d0, tp.d1, &total_bytes);
+            const down = try loadColSlicedBf16(gpa, device, try getSh(&idx_cache, &sh_layer, k_dn), k_dn, h, c.dense_inter, tp.d0, tp.d1, &total_bytes);
             break :blk .{ .dense = .{ .up = up, .down = down } };
         } else blk: {
             const k_rt = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.gate_kernel", .{i});
-            const router = try loadTransposedRouter(gpa, device, &sh, k_rt, h, c.experts, &total_bytes);
+            const router = try loadTransposedRouter(gpa, device, try getSh(&idx_cache, &sh_layer, k_rt), k_rt, h, c.experts, &total_bytes);
             const k_rb = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.router_bias", .{i});
-            const router_bias = try sh.loadFull(device, k_rb, &total_bytes);
+            const router_bias = try (try getSh(&idx_cache, &sh_layer, k_rb)).loadFull(device, k_rb, &total_bytes);
 
-            const mi: usize = c.moe_inter;
-            const up_p_per = mi * (h / 2);
-            const up_s_per = mi * (h / 32);
-            const dn_p_per = h * (mi / 2);
-            const dn_s_per = h * (mi / 32);
             const en_per = h * 4;
-
-            const k_upp = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj", .{i});
-            const up_p = try sh.loadSlice(device, k_upp, e0 * up_p_per, el * up_p_per, &total_bytes);
-            const k_ups = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj_scale", .{i});
-            const up_s = try sh.loadSlice(device, k_ups, e0 * up_s_per, el * up_s_per, &total_bytes);
-            const k_dnp = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{i});
-            const down_p = try sh.loadSlice(device, k_dnp, e0 * dn_p_per, el * dn_p_per, &total_bytes);
-            const k_dns = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj_scale", .{i});
-            const down_s = try sh.loadSlice(device, k_dns, e0 * dn_s_per, el * dn_s_per, &total_bytes);
             const k_en = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{i});
-            const exp_norm = try sh.loadSlice(device, k_en, e0 * en_per, el * en_per, &total_bytes);
+            const exp_norm = try (try getSh(&idx_cache, &sh_layer, k_en)).loadSlice(device, k_en, e0 * en_per, el * en_per, &total_bytes);
+
+            var up_p: ?mtl.Buffer = null;
+            var up_s: ?mtl.Buffer = null;
+            var down_p: ?mtl.Buffer = null;
+            var down_s: ?mtl.Buffer = null;
+            var tfq5_moe: ?Tfq5Moe = null;
+            if (c.is_tfq5) {
+                tfq5_moe = try loadTfq5MoeLayer(gpa, device, dir, i, e0, el, rp_ptr, &total_bytes);
+            } else {
+                const sh = &sh_layer.?;
+                const mi: usize = c.moe_inter;
+                const up_p_per = mi * (h / 2);
+                const up_s_per = mi * (h / 32);
+                const dn_p_per = h * (mi / 2);
+                const dn_s_per = h * (mi / 32);
+                const k_upp = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj", .{i});
+                up_p = try sh.loadSlice(device, k_upp, e0 * up_p_per, el * up_p_per, &total_bytes);
+                const k_ups = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj_scale", .{i});
+                up_s = try sh.loadSlice(device, k_ups, e0 * up_s_per, el * up_s_per, &total_bytes);
+                const k_dnp = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{i});
+                down_p = try sh.loadSlice(device, k_dnp, e0 * dn_p_per, el * dn_p_per, &total_bytes);
+                const k_dns = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj_scale", .{i});
+                down_s = try sh.loadSlice(device, k_dns, e0 * dn_s_per, el * dn_s_per, &total_bytes);
+            }
 
             const shared: ?SharedExpert = if (tp.has_shared) sh_blk: {
                 const k_su = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_up_proj", .{i});
+                const sh_su = try getSh(&idx_cache, &sh_layer, k_su);
                 var su: mtl.Buffer = undefined;
                 var su_s_off: usize = 0;
                 if (use_q8_shared) {
-                    const qm = try loadTransposedPackedQ8(device, &sh, k_su, h, c.shared_inter, cpu_q8_tmp, &total_bytes);
+                    const qm = try loadTransposedColSlicedPackedQ8(device, sh_su, k_su, h, c.shared_inter, tp.s0, tp.s1, cpu_q8_tmp, &total_bytes);
                     su = qm.buf;
                     su_s_off = qm.s_off;
                 } else {
-                    su = try loadTransposedBf16(gpa, device, &sh, k_su, h, c.shared_inter, &total_bytes);
+                    su = try loadTransposedSlicedBf16(gpa, device, sh_su, k_su, h, c.shared_inter, 0, h, tp.s0, tp.s1, &total_bytes);
                 }
                 const k_sd = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{i});
+                const sh_sd = try getSh(&idx_cache, &sh_layer, k_sd);
                 var sd: mtl.Buffer = undefined;
                 var sd_s_off: usize = 0;
                 if (use_q8_shared) {
-                    const qm = try loadTransposedPackedQ8(device, &sh, k_sd, c.shared_inter, h, cpu_q8_tmp, &total_bytes);
+                    const qm = try loadTransposedRowSlicedPackedQ8(device, sh_sd, k_sd, c.shared_inter, tp.s0, tp.s1, h, cpu_q8_tmp, &total_bytes);
                     sd = qm.buf;
                     sd_s_off = qm.s_off;
                 } else {
-                    sd = try loadTransposedBf16(gpa, device, &sh, k_sd, c.shared_inter, h, &total_bytes);
+                    sd = try loadTransposedSlicedBf16(gpa, device, sh_sd, k_sd, c.shared_inter, h, tp.s0, tp.s1, 0, h, &total_bytes);
                 }
                 const k_sn = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_expert_output_norm.scale", .{i});
-                const sn = try sh.loadFull(device, k_sn, &total_bytes);
+                const sn = try (try getSh(&idx_cache, &sh_layer, k_sn)).loadFull(device, k_sn, &total_bytes);
                 break :sh_blk .{ .up = su, .up_s_off = su_s_off, .down = sd, .down_s_off = sd_s_off, .norm = sn };
             } else null;
 
@@ -889,6 +1298,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
                 .up_s = up_s,
                 .down_p = down_p,
                 .down_s = down_s,
+                .tfq5 = tfq5_moe,
                 .exp_norm = exp_norm,
                 .shared = shared,
             } };
@@ -924,6 +1334,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
         .head_q8_s = head_q8_s,
         .head_v0 = head_v0,
         .head_v1 = head_v1,
+        .tfq5_lut = tfq5_lut,
         .layers = layers,
         .resident_bytes = total_bytes,
     };

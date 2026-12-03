@@ -93,7 +93,16 @@ pub fn dispatchBf16Proj(m: *const Model, e: mtl.ComputeEncoder, x: mtl.Buffer, x
 fn dispatchProjMaybeQ8(m: *const Model, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, w: mtl.Buffer, s_off: usize, y: mtl.Buffer, y_off: usize, rows: usize, n: usize, k: usize, mode: enum { bf16, relu2, f32 }) void {
     if (s_off > 0) {
         const qa = extern struct { rows: u32, n: u32, k: u32, pad: u32 }{ .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k), .pad = 0 };
-        if (rows > 16) {
+        if (rows > 16 and m.new_mm and platform.c.getenv("ERGO_NO_Q8_NAX") == null) {
+            const p = switch (mode) { .bf16 => m.q8_nax_bf16, .relu2 => m.q8_nax_relu2, .f32 => m.q8_nax_f32 };
+            e.setPipeline(p);
+            e.setBuffer(x, x_off, 0);
+            e.setBuffer(w, 0, 1);
+            e.setBuffer(w, s_off, 2);
+            e.setBuffer(y, y_off, 3);
+            e.setValue(qa, 4);
+            e.dispatchGroups(mtl.Size.of((n + 63) / 64, (rows + 63) / 64, 1), mtl.Size.of(128, 1, 1));
+        } else if (rows > 16) {
             const pk: K = switch (mode) { .bf16 => .q8_mma_bf16, .relu2 => .q8_mma_relu2, .f32 => .q8_mma_f32 };
             e.setPipeline(m.pipe(pk));
             e.setBuffer(x, x_off, 0);
@@ -605,15 +614,55 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                 e.barrier();
 
                 prof.mark(m, &cb, &e, 4);
-                // Routed MXFP4 up + ReLU^2 (n > 16: hardware MMA 32x64; n == 1: r1; n <= 4: r4; n <= 16: r8)
+                // Routed experts: TFQ5 (Ergo-TFQ-Balanced .tffp5) OR MXFP4 (Amazon-FMR/Ergo)
                 const max_slots = @min(@as(usize, tp.localExperts()), total_pairs);
+                if (moe.tfq5) |tq| {
+                    const lut = m.weights.tfq5_lut.?;
+                    const up_args = XpArgs{ .K = c.hidden, .N = c.moe_inter, .topk = c.topk, .first = tp.e0 };
+                    const dn_args = XpArgs{ .K = c.moe_inter, .N = c.hidden, .topk = c.topk, .first = tp.e0 };
+                    const gemm_min: usize = if (platform.c.getenv("ERGO_TFQ5_GEMM_MIN")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 32) else 32;
+                    const use_tfq_gemm = (n >= gemm_min) and (platform.c.getenv("ERGO_NO_TFQ5_GEMM") == null);
+                    const use_r6 = tq.uniform_r6 and (platform.c.getenv("ERGO_TFQ5_GENERIC") == null);
+                    const y_grid = if (use_tfq_gemm) ((total_pairs + 63) / 64 + max_slots) else max_slots;
+                    const up_pipe = if (use_tfq_gemm) (if (use_r6) m.tfq5_up_gemm_r6 else m.tfq5_up_gemm) else (if (use_r6) m.tfq5_up_slot_r6 else m.tfq5_up_slot);
+                    const dn_pipe = if (use_tfq_gemm) (if (use_r6) m.tfq5_down_gemm_r6 else m.tfq5_down_gemm) else (if (use_r6) m.tfq5_down_slot_r6 else m.tfq5_down_slot);
+                    e.setPipeline(up_pipe);
+                    e.setBuffer(s.x, 0, 0);
+                    e.setBuffer(tq.weights, 0, 1);
+                    e.setBuffer(tq.scales, 0, 2);
+                    e.setBuffer(tq.su_sv, 0, 3);
+                    e.setBuffer(lut, 0, 4);
+                    e.setBuffer(tq.up_descs, 0, 5);
+                    e.setBuffer(s.slots, 0, 6);
+                    e.setBuffer(s.nslots, 0, 7);
+                    e.setBuffer(s.pairs, 0, 8);
+                    e.setBuffer(s.xp_act, 0, 9);
+                    e.setValue(up_args, 10);
+                    e.dispatchGroups(mtl.Size.of((c.moe_inter + 127) / 128, y_grid, 1), mtl.Size.of(256, 1, 1));
+                    e.barrier();
+
+                    e.setPipeline(dn_pipe);
+                    e.setBuffer(s.xp_act, 0, 0);
+                    e.setBuffer(tq.weights, 0, 1);
+                    e.setBuffer(tq.scales, 0, 2);
+                    e.setBuffer(tq.su_sv, 0, 3);
+                    e.setBuffer(lut, 0, 4);
+                    e.setBuffer(tq.down_descs, 0, 5);
+                    e.setBuffer(s.slots, 0, 6);
+                    e.setBuffer(s.nslots, 0, 7);
+                    e.setBuffer(s.pairs, 0, 8);
+                    e.setBuffer(s.xp_out, 0, 9);
+                    e.setValue(dn_args, 10);
+                    e.dispatchGroups(mtl.Size.of((c.hidden + 127) / 128, y_grid, 1), mtl.Size.of(256, 1, 1));
+                    e.barrier();
+                } else {
                 const use_xp_mma = n > 192 and platform.c.getenv("ERGO_NO_MXFP4_MMA") == null;
                 const use_xp32 = (!use_xp_mma) and m.new_mm and n >= 48 and platform.c.getenv("ERGO_NO_XP32") == null;
                 if (use_xp32) {
                     e.setPipeline(m.xp_up32);
                     e.setBuffer(s.x, 0, 0);
-                    e.setBuffer(moe.up_p, 0, 1);
-                    e.setBuffer(moe.up_s, 0, 2);
+                    e.setBuffer(moe.up_p.?, 0, 1);
+                    e.setBuffer(moe.up_s.?, 0, 2);
                     e.setBuffer(s.slots, 0, 3);
                     e.setBuffer(s.nslots, 0, 4);
                     e.setBuffer(s.pairs, 0, 5);
@@ -624,8 +673,8 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
 
                     e.setPipeline(m.xp_down32);
                     e.setBuffer(s.xp_act, 0, 0);
-                    e.setBuffer(moe.down_p, 0, 1);
-                    e.setBuffer(moe.down_s, 0, 2);
+                    e.setBuffer(moe.down_p.?, 0, 1);
+                    e.setBuffer(moe.down_s.?, 0, 2);
                     e.setBuffer(s.slots, 0, 3);
                     e.setBuffer(s.nslots, 0, 4);
                     e.setBuffer(s.pairs, 0, 5);
@@ -637,8 +686,8 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                     const y_tiles = if (m.new_mm) ((total_pairs + 63) / 64 + max_slots) else max_slots;
                     e.setPipeline(if (m.new_mm) m.xp_up else m.pipe(.mxfp4_up_mma));
                     e.setBuffer(s.x, 0, 0);
-                    e.setBuffer(moe.up_p, 0, 1);
-                    e.setBuffer(moe.up_s, 0, 2);
+                    e.setBuffer(moe.up_p.?, 0, 1);
+                    e.setBuffer(moe.up_s.?, 0, 2);
                     e.setBuffer(s.slots, 0, 3);
                     e.setBuffer(s.nslots, 0, 4);
                     e.setBuffer(s.pairs, 0, 5);
@@ -649,8 +698,8 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
 
                     e.setPipeline(if (m.new_mm) m.xp_down else m.pipe(.mxfp4_down_mma));
                     e.setBuffer(s.xp_act, 0, 0);
-                    e.setBuffer(moe.down_p, 0, 1);
-                    e.setBuffer(moe.down_s, 0, 2);
+                    e.setBuffer(moe.down_p.?, 0, 1);
+                    e.setBuffer(moe.down_s.?, 0, 2);
                     e.setBuffer(s.slots, 0, 3);
                     e.setBuffer(s.nslots, 0, 4);
                     e.setBuffer(s.pairs, 0, 5);
@@ -663,8 +712,8 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                     const dn_args = XpArgs{ .K = c.moe_inter, .N = c.hidden, .topk = c.topk, .first = tp.e0 };
                     e.setPipeline(m.pipe(.mxfp4_up_v1));
                     e.setBuffer(s.x, 0, 0);
-                    e.setBuffer(moe.up_p, 0, 1);
-                    e.setBuffer(moe.up_s, 0, 2);
+                    e.setBuffer(moe.up_p.?, 0, 1);
+                    e.setBuffer(moe.up_s.?, 0, 2);
                     e.setBuffer(s.slots, 0, 3);
                     e.setBuffer(s.nslots, 0, 4);
                     e.setBuffer(s.pairs, 0, 5);
@@ -674,8 +723,8 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                     if (n > 1) {
                         e.setPipeline(m.pipe(.mxfp4_up_vm));
                         e.setBuffer(s.x, 0, 0);
-                        e.setBuffer(moe.up_p, 0, 1);
-                        e.setBuffer(moe.up_s, 0, 2);
+                        e.setBuffer(moe.up_p.?, 0, 1);
+                        e.setBuffer(moe.up_s.?, 0, 2);
                         e.setBuffer(s.slots, 0, 3);
                         e.setBuffer(s.nslots, 0, 4);
                         e.setBuffer(s.pairs, 0, 5);
@@ -687,8 +736,8 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
 
                     e.setPipeline(m.pipe(.mxfp4_down_v1));
                     e.setBuffer(s.xp_act, 0, 0);
-                    e.setBuffer(moe.down_p, 0, 1);
-                    e.setBuffer(moe.down_s, 0, 2);
+                    e.setBuffer(moe.down_p.?, 0, 1);
+                    e.setBuffer(moe.down_s.?, 0, 2);
                     e.setBuffer(s.slots, 0, 3);
                     e.setBuffer(s.nslots, 0, 4);
                     e.setBuffer(s.pairs, 0, 5);
@@ -698,8 +747,8 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                     if (n > 1) {
                         e.setPipeline(m.pipe(.mxfp4_down_vm));
                         e.setBuffer(s.xp_act, 0, 0);
-                        e.setBuffer(moe.down_p, 0, 1);
-                        e.setBuffer(moe.down_s, 0, 2);
+                        e.setBuffer(moe.down_p.?, 0, 1);
+                        e.setBuffer(moe.down_s.?, 0, 2);
                         e.setBuffer(s.slots, 0, 3);
                         e.setBuffer(s.nslots, 0, 4);
                         e.setBuffer(s.pairs, 0, 5);
@@ -713,8 +762,8 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                     const dn_k: K = if (n == 1) .mxfp4_down_r1 else if (n <= 4) .mxfp4_down_r4 else .mxfp4_down_r8;
                     e.setPipeline(m.pipe(up_k));
                     e.setBuffer(s.x, 0, 0);
-                    e.setBuffer(moe.up_p, 0, 1);
-                    e.setBuffer(moe.up_s, 0, 2);
+                    e.setBuffer(moe.up_p.?, 0, 1);
+                    e.setBuffer(moe.up_s.?, 0, 2);
                     e.setBuffer(s.slots, 0, 3);
                     e.setBuffer(s.nslots, 0, 4);
                     e.setBuffer(s.pairs, 0, 5);
@@ -725,8 +774,8 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
 
                     e.setPipeline(m.pipe(dn_k));
                     e.setBuffer(s.xp_act, 0, 0);
-                    e.setBuffer(moe.down_p, 0, 1);
-                    e.setBuffer(moe.down_s, 0, 2);
+                    e.setBuffer(moe.down_p.?, 0, 1);
+                    e.setBuffer(moe.down_s.?, 0, 2);
                     e.setBuffer(s.slots, 0, 3);
                     e.setBuffer(s.nslots, 0, 4);
                     e.setBuffer(s.pairs, 0, 5);
@@ -734,6 +783,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                     e.setValue(XpArgs{ .K = c.moe_inter, .N = c.hidden, .topk = c.topk, .first = tp.e0 }, 7);
                     e.dispatchGroups(mtl.Size.of((c.hidden + 31) / 32, max_slots, 1), mtl.Size.of(256, 1, 1));
                     e.barrier();
+                }
                 }
 
                 prof.mark(m, &cb, &e, 5);
@@ -750,23 +800,90 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                 e.barrier();
 
                 prof.mark(m, &cb, &e, 6);
-                // Shared BF16 expert (only on shared_rank, e.g., Mac B!)
+                // Shared expert (sharded 50/50 across both Macs when tp.shared_tp == true, else owned by 1 rank)
                 if (moe.shared) |sh| {
-                    dispatchProjMaybeQ8(m, e, s.x, 0, sh.up, sh.up_s_off, s.dense_act, 0, n, c.shared_inter, h, .relu2);
+                    const sl: usize = tp.localShared();
+                    dispatchProjMaybeQ8(m, e, s.x, 0, sh.up, sh.up_s_off, s.dense_act, 0, n, sl, h, .relu2);
                     e.barrier();
-                    dispatchProjMaybeQ8(m, e, s.dense_act, 0, sh.down, sh.down_s_off, s.shared_out, 0, n, h, c.shared_inter, .bf16);
-                    e.barrier();
-                    e.setPipeline(m.pipe(.shared_rms));
-                    e.setBuffer(s.shared_out, 0, 0);
-                    e.setBuffer(sh.norm, 0, 1);
-                    e.setValue(NormArgs{ .rows = @intCast(n), .width = c.hidden, .eps = c.eps }, 2);
-                    e.dispatchGroups(mtl.Size.of(n, 1, 1), mtl.Size.of(1024, 1, 1));
-                    e.barrier();
+                    if (tp.shared_tp and tp.on()) {
+                        const pair = m.pair.?;
+                        if (want_spin) {
+                            const slot = (try pair.gpuBegin(n * h * 2, true)) orelse return error.ErgoTpNeedsGpu;
+                            dispatchProjMaybeQ8(m, e, s.dense_act, 0, sh.down, sh.down_s_off, slot.wbuf, slot.send_off, n, h, sl, .bf16);
+                            e.barrier();
+                            const ga = GateArgs{ .rows = @intCast(n), .width = c.hidden, .x = @truncate(slot.x), .has_next = 0, .eps = c.eps };
+                            e.setPipeline(m.pipe(.pair_shared_rms_spin));
+                            e.setBuffer(slot.wbuf, slot.sync_off, 0);
+                            e.setBuffer(slot.wbuf, slot.flag_off, 1);
+                            e.setBuffer(slot.wbuf, slot.send_off, 2);
+                            e.setBuffer(slot.wbuf, slot.recv_off, 3);
+                            e.setBuffer(sh.norm, 0, 4);
+                            e.setBuffer(s.shared_out, 0, 5);
+                            e.setValue(ga, 6);
+                            e.dispatchGroups(mtl.Size.of(n, 1, 1), mtl.Size.of(1024, 1, 1));
+                            e.barrier();
+                        } else {
+                            if (n > 1024) { e.end(); cb.commit(); cb.wait(); cb = m.queue.commandBuffer(); e = cb.compute(.serial); }
+                            const use_q8_sh = (tp_mode == 2);
+                            const sh_step: usize = if (use_q8_sh) 2048 else 1024;
+                            const sh_row_b: usize = if (use_q8_sh) q8_row_bytes else (h * 2);
+                            var roff: usize = 0;
+                            while (roff < n) {
+                                const rn = @min(n - roff, sh_step);
+                                const slot = (try pair.gpuBegin(rn * sh_row_b, false)) orelse return error.ErgoTpNeedsGpu;
+                                if (use_q8_sh) {
+                                    dispatchProjMaybeQ8(m, e, s.dense_act, roff * sl * 2, sh.down, sh.down_s_off, s.branch, 0, rn, h, sl, .bf16);
+                                    e.barrier();
+                                    e.setPipeline(m.pipe(.bf16_to_q8_row));
+                                    e.setBuffer(s.branch, 0, 0);
+                                    e.setBuffer(slot.wbuf, slot.send_off, 1);
+                                    e.setValue(Q8PackArgs{ .rows = @intCast(rn), .width = c.hidden, .row_bytes = @intCast(q8_row_bytes) }, 2);
+                                    e.dispatchGroups(mtl.Size.of(rn, 1, 1), mtl.Size.of(1024, 1, 1));
+                                } else {
+                                    dispatchProjMaybeQ8(m, e, s.dense_act, roff * sl * 2, sh.down, sh.down_s_off, slot.wbuf, slot.send_off, rn, h, sl, .bf16);
+                                }
+                                e.barrier();
+                                e.end();
+                                cb.signal(slot.posted, slot.x);
+                                cb.waitFor(slot.landed, slot.x);
+                                e = cb.compute(.serial);
+                                if (tp.rank == 0) {
+                                    const ga = GateArgs{ .rows = @intCast(rn), .width = c.hidden, .x = @truncate(slot.x), .has_next = 0, .eps = c.eps };
+                                    e.setPipeline(m.pipe(if (use_q8_sh) .pair_shared_rms_ev_q8 else .pair_shared_rms_ev));
+                                    e.setBuffer(slot.wbuf, slot.send_off, 0);
+                                    e.setBuffer(slot.wbuf, slot.recv_off, 1);
+                                    e.setBuffer(sh.norm, 0, 2);
+                                    e.setBuffer(s.shared_out, roff * h * 2, 3);
+                                    e.setValue(ga, 4);
+                                    e.dispatchGroups(mtl.Size.of(rn, 1, 1), mtl.Size.of(1024, 1, 1));
+                                }
+                                if (roff + rn < n) {
+                                    e.end();
+                                    cb.commit();
+                                    cb.wait();
+                                    cb = m.queue.commandBuffer();
+                                    e = cb.compute(.serial);
+                                } else {
+                                    e.barrier();
+                                }
+                                roff += rn;
+                            }
+                        }
+                    } else {
+                        dispatchProjMaybeQ8(m, e, s.dense_act, 0, sh.down, sh.down_s_off, s.shared_out, 0, n, h, sl, .bf16);
+                        e.barrier();
+                        e.setPipeline(m.pipe(.shared_rms));
+                        e.setBuffer(s.shared_out, 0, 0);
+                        e.setBuffer(sh.norm, 0, 1);
+                        e.setValue(NormArgs{ .rows = @intCast(n), .width = c.hidden, .eps = c.eps }, 2);
+                        e.dispatchGroups(mtl.Size.of(n, 1, 1), mtl.Size.of(1024, 1, 1));
+                        e.barrier();
+                    }
                 }
 
                 prof.mark(m, &cb, &e, 7);
                 // Weighted combine + fused all-reduce + post_ffn_norm + residual gate + next pre-norm (16 MiB / 1024-row RDMA slices!)
-                const ca = CombineArgs{ .rows = @intCast(n), .width = c.hidden, .topk = c.topk, .has_shared = if (moe.shared != null) 1 else 0 };
+                const ca = CombineArgs{ .rows = @intCast(n), .width = c.hidden, .topk = c.topk, .has_shared = if (moe.shared != null and (!tp.shared_tp or tp.rank == 0)) 1 else 0 };
                 if (tp.on()) {
                     if (!want_spin and n > 1024) { e.end(); cb.commit(); cb.wait(); cb = m.queue.commandBuffer(); e = cb.compute(.serial); }
                     const pair = m.pair.?;

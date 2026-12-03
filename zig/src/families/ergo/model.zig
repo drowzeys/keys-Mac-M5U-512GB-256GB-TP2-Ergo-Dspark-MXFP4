@@ -76,6 +76,9 @@ pub const Kernel = enum(usize) {
     q8_mma_relu2,
     q8_mma_f32,
     argmax_val_f32,
+    pair_shared_rms_spin,
+    pair_shared_rms_ev,
+    pair_shared_rms_ev_q8,
 };
 
 const kernel_names = [_][:0]const u8{
@@ -146,6 +149,9 @@ const kernel_names = [_][:0]const u8{
     "ergo_q8_mma_relu2",
     "ergo_q8_mma_f32",
     "ergo_argmax_val_f32",
+    "ergo_pair_shared_rms_spin",
+    "ergo_pair_shared_rms_ev",
+    "ergo_pair_shared_rms_ev_q8",
 };
 
 pub const LoadOptions = struct {
@@ -169,9 +175,20 @@ pub const Model = struct {
     xp_down128: mtl.Pipeline,
     xp_up32: mtl.Pipeline,
     xp_down32: mtl.Pipeline,
+    tfq5_up_slot: mtl.Pipeline,
+    tfq5_down_slot: mtl.Pipeline,
+    tfq5_up_gemm: mtl.Pipeline,
+    tfq5_down_gemm: mtl.Pipeline,
+    tfq5_up_slot_r6: mtl.Pipeline,
+    tfq5_down_slot_r6: mtl.Pipeline,
+    tfq5_up_gemm_r6: mtl.Pipeline,
+    tfq5_down_gemm_r6: mtl.Pipeline,
     warmed: bool = false,
     gemm: mtl.Pipeline,
     relu2: mtl.Pipeline,
+    q8_nax_bf16: mtl.Pipeline,
+    q8_nax_relu2: mtl.Pipeline,
+    q8_nax_f32: mtl.Pipeline,
     attn: [2][2]mtl.Pipeline, // [query rows % 64 == 0][keys % 32 == 0]
     vattn: mtl.Pipeline,
     ring_vattn: mtl.Pipeline,
@@ -218,12 +235,27 @@ pub const Model = struct {
         const xp_down128 = try mtl.Pipeline.init(device, xp_lib, "ergo_xp_down_mm128", false);
         const xp_up32 = try mtl.Pipeline.init(device, xp_lib, "ergo_xp_up_mm32", false);
         const xp_down32 = try mtl.Pipeline.init(device, xp_lib, "ergo_xp_down_mm32", false);
+        const tfq_src = try frags.source(device, gpa, ks.ergo_tfq5);
+        defer gpa.free(tfq_src);
+        const tfq_lib = try mtl.Library.fromSource(device, tfq_src, mtl.CompileOptions.mlx());
+        defer tfq_lib.deinit();
+        const tfq5_up_slot = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_up_slot", false);
+        const tfq5_down_slot = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_down_slot", false);
+        const tfq5_up_gemm = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_up_gemm", false);
+        const tfq5_down_gemm = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_down_gemm", false);
+        const tfq5_up_slot_r6 = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_up_slot_r6", false);
+        const tfq5_down_slot_r6 = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_down_slot_r6", false);
+        const tfq5_up_gemm_r6 = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_up_gemm_r6", false);
+        const tfq5_down_gemm_r6 = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_down_gemm_r6", false);
         const gm_src = try frags.source(device, gpa, ks.ergo_gemm);
         defer gpa.free(gm_src);
         const gm_lib = try mtl.Library.fromSource(device, gm_src, mtl.CompileOptions.mlx());
         defer gm_lib.deinit();
         const gemm = try mtl.Pipeline.init(device, gm_lib, "ergo_gemm_bf16", false);
         const relu2 = try mtl.Pipeline.init(device, gm_lib, "ergo_relu2_bf16", false);
+        const q8_nax_bf16 = try mtl.Pipeline.init(device, gm_lib, "ergo_q8_nax_bf16", false);
+        const q8_nax_relu2 = try mtl.Pipeline.init(device, gm_lib, "ergo_q8_nax_relu2", false);
+        const q8_nax_f32 = try mtl.Pipeline.init(device, gm_lib, "ergo_q8_nax_f32", false);
         const at_src = try frags.source(device, gpa, ks.ergo_attn);
         defer gpa.free(at_src);
         const at_lib = try mtl.Library.fromSource(device, at_src, mtl.CompileOptions.mlx());
@@ -261,8 +293,19 @@ pub const Model = struct {
             .xp_down128 = xp_down128,
             .xp_up32 = xp_up32,
             .xp_down32 = xp_down32,
+            .tfq5_up_slot = tfq5_up_slot,
+            .tfq5_down_slot = tfq5_down_slot,
+            .tfq5_up_gemm = tfq5_up_gemm,
+            .tfq5_down_gemm = tfq5_down_gemm,
+            .tfq5_up_slot_r6 = tfq5_up_slot_r6,
+            .tfq5_down_slot_r6 = tfq5_down_slot_r6,
+            .tfq5_up_gemm_r6 = tfq5_up_gemm_r6,
+            .tfq5_down_gemm_r6 = tfq5_down_gemm_r6,
             .gemm = gemm,
             .relu2 = relu2,
+            .q8_nax_bf16 = q8_nax_bf16,
+            .q8_nax_relu2 = q8_nax_relu2,
+            .q8_nax_f32 = q8_nax_f32,
             .attn = attn,
             .vattn = vattn,
             .ring_vattn = ring_vattn,

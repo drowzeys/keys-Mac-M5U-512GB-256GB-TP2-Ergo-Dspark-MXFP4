@@ -2251,3 +2251,90 @@ kernel void ergo_q8_mma_f32(const device bfloat* X [[buffer(0)]], const device c
   threadgroup bfloat xs[32u * 40u], ws[64u * 40u]; threadgroup float ys[32u * 64u];
   ergo_q8_mma_impl<2u>(X, Wp, Ws, Y, a, xs, ws, ys, tg, tid, sg);
 }
+
+// --- 18. TP=2 Sharded Shared-Expert All-Reduce + RMSNorm (symmetric 50/50 split on both Macs!) ---
+kernel void ergo_pair_shared_rms_spin(volatile coherent(system) device uint* sync [[buffer(0)]],
+                                      volatile coherent(system) device uint* flag [[buffer(1)]],
+                                      const device ushort* mine [[buffer(2)]],
+                                      volatile coherent(system) device uint* peer [[buffer(3)]],
+                                      const device float* scale [[buffer(4)]],
+                                      device bfloat* out [[buffer(5)]],
+                                      constant GateArgs& a [[buffer(6)]],
+                                      uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[32];
+  ergo_pair_post_wait(sync, flag, a.x, t);
+  threadgroup_barrier(mem_flags::mem_device);
+  if (ERGO_TP_RANK != 0u) return;
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_system);
+  float sq = 0.0f;
+  for (uint i = t; i < a.width; i += 1024u) {
+    const ulong at = ulong(r) * a.width + i;
+    const uint pw = peer[at >> 1];
+    const float s = ergo_bf16_bits(uint(mine[at])) + ergo_bf16_bits((pw >> ((at & 1u) * 16u)) & 0xFFFFu);
+    sq = fma(s, s, sq);
+  }
+  const float rs = precise::rsqrt(ergo_tg_sum1024(sq, part, sg, lane) / float(a.width) + a.eps);
+  device bfloat* dst = out + ulong(r) * a.width;
+  for (uint i = t; i < a.width; i += 1024u) {
+    const ulong at = ulong(r) * a.width + i;
+    const uint pw = peer[at >> 1];
+    const float s = ergo_bf16_bits(uint(mine[at])) + ergo_bf16_bits((pw >> ((at & 1u) * 16u)) & 0xFFFFu);
+    dst[i] = bfloat(s * rs * scale[i]);
+  }
+}
+
+kernel void ergo_pair_shared_rms_ev(const device ushort* mine [[buffer(0)]],
+                                    const device ushort* peer [[buffer(1)]],
+                                    const device float* scale [[buffer(2)]],
+                                    device bfloat* out [[buffer(3)]],
+                                    constant GateArgs& a [[buffer(4)]],
+                                    uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[32];
+  float sq = 0.0f;
+  for (uint i = t; i < a.width; i += 1024u) {
+    const ulong at = ulong(r) * a.width + i;
+    const float s = ergo_bf16_bits(uint(mine[at])) + ergo_bf16_bits(uint(peer[at]));
+    sq = fma(s, s, sq);
+  }
+  const float rs = precise::rsqrt(ergo_tg_sum1024(sq, part, sg, lane) / float(a.width) + a.eps);
+  device bfloat* dst = out + ulong(r) * a.width;
+  for (uint i = t; i < a.width; i += 1024u) {
+    const ulong at = ulong(r) * a.width + i;
+    const float s = ergo_bf16_bits(uint(mine[at])) + ergo_bf16_bits(uint(peer[at]));
+    dst[i] = bfloat(s * rs * scale[i]);
+  }
+}
+
+kernel void ergo_pair_shared_rms_ev_q8(const device uchar* mine [[buffer(0)]],
+                                       const device uchar* peer [[buffer(1)]],
+                                       const device float* scale [[buffer(2)]],
+                                       device bfloat* out [[buffer(3)]],
+                                       constant GateArgs& a [[buffer(4)]],
+                                       uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[32];
+  const uint n_groups = a.width >> 5;
+  const uint row_bytes = a.width + n_groups * 2u;
+  const device char* mr = (const device char*)(mine + ulong(r) * row_bytes);
+  const device char* pr = (const device char*)(peer + ulong(r) * row_bytes);
+  const device half* msc = (const device half*)(mine + ulong(r) * row_bytes + a.width);
+  const device half* psc = (const device half*)(peer + ulong(r) * row_bytes + a.width);
+  float svals[8];
+  float sq = 0.0f;
+  for (uint j = 0u; j < 8u; ++j) {
+    const uint g = j * 32u + sg;
+    const uint i = (g << 5) + lane;
+    const float s = float(mr[i]) * float(msc[g]) + float(pr[i]) * float(psc[g]);
+    svals[j] = s;
+    sq = fma(s, s, sq);
+  }
+  const float rs = precise::rsqrt(ergo_tg_sum1024(sq, part, sg, lane) / float(a.width) + a.eps);
+  device bfloat* dst = out + ulong(r) * a.width;
+  for (uint j = 0u; j < 8u; ++j) {
+    const uint g = j * 32u + sg;
+    const uint i = (g << 5) + lane;
+    dst[i] = bfloat(svals[j] * rs * scale[i]);
+  }
+}

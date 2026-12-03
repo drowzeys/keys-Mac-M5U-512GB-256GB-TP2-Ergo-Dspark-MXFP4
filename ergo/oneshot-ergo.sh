@@ -1,56 +1,53 @@
 #!/bin/bash
-# Amazon Ergo 1.1T (MXFP4) + Ergo-dspark on two M5 Ultra Mac Studios (512 GB + 256 GB), TensorFold, uneven TP=2.
-# Champion v2.0: prebuilt zero-build macOS ARM64 bundle, packed Q8 dense (shared + QKV/O),
-# TP-sharded Q8 lm_head, TP-sharded Q4/Q8 Ergo-dspark, Group-32 INT8 prefill RDMA, BM=32 NAX short-TTFT,
-# NAX ring attention and Keys-Concurrency-Patch. Routing is stock (all 8 routed experts per token) unless you ask
-# for --mode pruned.
+# Amazon Ergo 1.1T (TFQ5 Balanced / MXFP4) + Ergo-dspark on two M5 Ultra Mac Studios (512 GB + 256 GB), TensorFold.
+# v3.0-tfq-even: prebuilt zero-build macOS ARM64 bundle (auto-detects BOTH TensorFold/Ergo-TFQ-Balanced 3.0 bpw TFQ5
+# and Amazon-FMR/Ergo MXFP4 in one binary), even/balanced TP=2 (132/124 on TFQ5, 174/82 on MXFP4), 100% stock top-8
+# routing (zero pruning), M5 Ultra NAX TFQ5 + Q8 dense kernels, TP-sharded Q8 lm_head, TP-sharded Q4/Q8 Ergo-dspark,
+# Group-32 INT8 prefill RDMA, NAX ring attention, and Keys-Concurrency-Patch.
 #
 #   ergo/oneshot-ergo.sh --peer USER@SECOND_MAC [options]
 #
 # Run it on the 512 GB Mac from a clone of this repository. USER@SECOND_MAC is the 256 GB Mac, reachable over ssh
 # without a password. By default this downloads the prebuilt macOS ARM64 binaries (no Zig or Xcode build needed).
 #
-#   --model DIR      an existing download of huggingface.co/Amazon-FMR/Ergo (default: fetch into --models-dir, 583 GB)
-#   --dspark DIR     an existing download of huggingface.co/Amazon-FMR/Ergo-dspark (default: fetch, ~6 GB)
-#   --models-dir DIR where to download (default ~/models)
-#   --run WHAT       serve (start the OpenAI API server on http://127.0.0.1:8040/v1: stock routing, sampling, DSpark;
-#                    it runs until Ctrl-C or ergo/serve_pair.sh --stop),
-#                    champion (default: the benchmark pack — stock routing: 48 tok/s Rust, 35.0 reasoning, 32.8 prose,
-#                    30.0 plain, 0.48 s TTFT), pack (same as champion),
-#                    prune-sweep (experimental: stock top-8 against three pruned settings in one load),
-#                    sweep (8K -> 250K prefill & decode sweep, 1,044 tok/s prefill),
-#                    conc (C=1..8 concurrency scaling benchmark, up to 71.9 tok/s),
-#                    smoke (fast 4-layer check), none (setup only)
-#   --mode MODE      stock (default: all 8 routed experts per token, the model as trained),
-#                    pruned (experimental, changes the output: runs 4-6 of the 8 routed experts during decode)
-#   --experts N      routed experts on the 512 GB Mac (default 174; sweep uses 183 for 250K context)
-#   --dspark-q BITS  in-memory Ergo-dspark quantization: 4 (default, dr=7.7ms) or 8 (dr=8.2ms)
-#   --build          compile from source with Zig 0.17.0 instead of downloading the prebuilt ARM64 release bundle
-#   --dry-run        print what would be done
+#   --model DIR          existing download of TensorFold/Ergo-TFQ-Balanced (426 GB) or Amazon-FMR/Ergo (583 GB)
+#   --model-format FMT   tfq5 (default: TensorFold/Ergo-TFQ-Balanced, 426 GB, even TP=2) or mxfp4 (Amazon-FMR/Ergo, 583 GB)
+#   --dspark DIR         an existing download of huggingface.co/Amazon-FMR/Ergo-dspark (default: fetch, ~6 GB)
+#   --models-dir DIR     where to download (default ~/models)
+#   --run WHAT           serve (start the OpenAI API server on http://127.0.0.1:8040/v1: stock routing, sampling, DSpark),
+#                        champion (default: full 64L stock top-8 benchmark pack — zero expert pruning),
+#                        pack (same as champion),
+#                        sweep (8K -> 250K prefill & decode sweep),
+#                        conc (C=1..8 concurrency scaling benchmark),
+#                        smoke (fast 4-layer link & kernel check), none (setup only)
+#   --experts N          routed experts on the 512 GB Mac (TFQ5 default 132, sweep 144; MXFP4 default 174, sweep 183)
+#   --dspark-q BITS      in-memory Ergo-dspark quantization: 4 (default, dr=7.7ms) or 8 (dr=8.2ms)
+#   --build              compile from source with Zig 0.17.0 instead of downloading the prebuilt ARM64 release bundle
+#   --dry-run            print what would be done
 #
 # What it needs and will NOT do for you (it never uses sudo):
 #   * macOS 27.2.1 or later on both Macs, RDMA over Thunderbolt enabled (rdma_ctl enable, from Recovery)
 #   * GPU wired limits of 500000 MB (512 GB Mac) and 249000 MB (256 GB Mac): sudo sysctl iogpu.wired_limit_mb=...
 #   * No Zig or Xcode needed when using the default prebuilt bundle (`hf` CLI only if downloading models).
-# The 256 GB Mac holds NO 583 GB main weights on disk (streamed over TB5 at start); only the 6 GB drafter is mirrored
-# over Thunderbolt 5 (~3 s) so TP=2 sharded Ergo-dspark runs across both GPUs.
+# The 256 GB Mac holds NO 426 GB main weights on disk (streamed over TB5 at start in ~43 s); only the 6 GB drafter is
+# mirrored over Thunderbolt 5 (~3 s) so TP=2 sharded Ergo-dspark runs across both GPUs.
 # Each rank runs under ergo/memguard.py; quit other large programs on both Macs first.
 set -o pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(dirname "$HERE")"
 MIN_MACOS="27.2.1"; MIN_RAM0_GB=500; MIN_RAM1_GB=250; WIRED0_MB=500000; WIRED1_MB=249000
 GUARD0_GB=45; GUARD1_GB=42; SHARD_PORT=7496
 
-# Prebuilt macOS ARM64 bundle v2.1 (tensorfold-native = the OpenAI server, tf-ergo-tp = the benchmark driver,
-# ergo_shard_srv, libmcdma-fabric.dylib; SHA-256 pinned)
-BUNDLE_URL="https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/download/v2.1-server/ergo-server-macos-arm64-v2.1.tar.gz"
-BUNDLE_SHA256="65439071709301fc18beaaa7f61953a493a22c6690b9c303ea5b6b8e7eb52e92"
+# Prebuilt macOS ARM64 bundle v3.0-tfq-even (tensorfold-native + tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib; SHA-256 pinned)
+BUNDLE_URL="https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/download/v3.0-tfq-even/ergo-tfq-even-macos-arm64-v3.0.tar.gz"
+BUNDLE_SHA256="a20209627d5d08f8c2eae5e3d8affd791d88951d4352e60db2cf0ba58d9615a4"
 LIB_DIR=".local/opt/ergo-pair"   # under each Mac's home folder
 
-PEER=""; MODEL=""; DSPARK=""; MODELS="$HOME/models"; WHAT=champion; MODE=stock; EXPERTS=""; DSPARK_Q=4; BUILD=0; DRY=0
+PEER=""; MODEL=""; FMT="tfq5"; DSPARK=""; MODELS="$HOME/models"; WHAT=champion; MODE=stock; EXPERTS=""; DSPARK_Q=4; BUILD=0; DRY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --peer) PEER="$2"; shift ;;
     --model) MODEL="$2"; shift ;;
+    --model-format) FMT="$2"; shift ;;
     --dspark) DSPARK="$2"; shift ;;
     --models-dir) MODELS="$2"; shift ;;
     --run) WHAT="$2"; shift ;;
@@ -66,8 +63,22 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$PEER" ] || { echo "--peer USER@SECOND_MAC is required (the 256 GB Mac, reachable over ssh without a password)"; exit 2; }
 case "$WHAT" in serve|champion|pack|prune-sweep|sweep|conc|smoke|none) ;; *) echo "--run must be serve, champion, pack, prune-sweep, sweep, conc, smoke or none"; exit 2 ;; esac
+case "$FMT" in tfq5|mxfp4) ;; *) echo "--model-format must be tfq5 or mxfp4"; exit 2 ;; esac
 case "$MODE" in stock|pruned) ;; *) echo "--mode must be stock or pruned"; exit 2 ;; esac
-[ -n "$EXPERTS" ] || { [ "$WHAT" = sweep ] && EXPERTS=183 || EXPERTS=174; }
+if [ -n "$MODEL" ] && [ -f "$MODEL/model-00001-of-00065.safetensors" ] && [ ! -f "$MODEL/pw_v5_tables.bin" ]; then
+  FMT="mxfp4"
+fi
+if [ -z "$EXPERTS" ]; then
+  if [ "$FMT" = "tfq5" ]; then
+    case "$WHAT" in
+      sweep) EXPERTS=144 ;;
+      conc)  EXPERTS=136 ;;
+      *)     EXPERTS=132 ;;
+    esac
+  else
+    [ "$WHAT" = sweep ] && EXPERTS=183 || EXPERTS=174
+  fi
+fi
 
 say() { printf '\n== %s\n' "$*"; }
 info() { printf '   %s\n' "$*"; }
@@ -154,13 +165,17 @@ if [ "$BUILD" -eq 1 ]; then
   [ "$(zig version)" = "0.17.0" ] || fail "Zig $(zig version) found; this tree builds with 0.17.0"
 fi
 if pgrep -f "[t]f-ergo-tp" >/dev/null || peer 'pgrep -f "[t]f-ergo-tp" >/dev/null'; then fail "an Ergo run is already going on one of the Macs"; fi
-info "Memory: 512 GB Mac wires ~383 GiB and 256 GB Mac ~191 GiB (174/82 split). Quit other large apps on both."
+if [ "$FMT" = "tfq5" ]; then
+  info "Memory (TFQ5 even TP=2): 512 GB Mac wires ~223 GiB and 256 GB Mac ~195 GiB ($EXPERTS/$((256 - EXPERTS)) split). Quit other large apps on both."
+else
+  info "Memory (MXFP4 uneven TP=2): 512 GB Mac wires ~383 GiB and 256 GB Mac ~191 GiB ($EXPERTS/$((256 - EXPERTS)) split). Quit other large apps on both."
+fi
 
 links
 PEER_TB="$(head -1 "$LINKF" | awk '{print $4}')"
 case "$PEER" in *@*) PEER_TB="${PEER%@*}@$PEER_TB" ;; esac
 
-say "3. Prebuilt v2.1 runtime (tensorfold-native + tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib)"
+say "3. Prebuilt v3.0-tfq-even runtime (tensorfold-native + tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib)"
 LIB="$HOME/$LIB_DIR/libmcdma-fabric.dylib"
 BIN="$ROOT/zig-out/bin/tf-ergo-tp"
 NATIVE="$ROOT/zig-out/native/bin/tensorfold-native"
@@ -210,13 +225,25 @@ fetch() {  # fetch REPO DIR NEED_GB
   [ "${free:-0}" -ge "$3" ] || fail "$1 needs about $3 GB free under $(dirname "$2"); ${free:-0} GB are free"
   run "mkdir -p '$2' && hf download '$1' --local-dir '$2'"
 }
-[ -n "$MODEL" ] || MODEL="$MODELS/Amazon-FMR-Ergo"
 [ -n "$DSPARK" ] || DSPARK="$MODELS/Amazon-FMR-Ergo-dspark"
 fetch Amazon-FMR/Ergo-dspark "$DSPARK" 10
-fetch Amazon-FMR/Ergo "$MODEL" 620
-if [ "$DRY" -eq 0 ]; then
-  n=$(ls "$MODEL"/model-*-of-00065.safetensors 2>/dev/null | wc -l | tr -d ' ')
-  [ "$n" = 65 ] || fail "$MODEL holds $n of the 65 weight shards"
+if [ "$FMT" = "tfq5" ]; then
+  [ -n "$MODEL" ] || MODEL="$MODELS/Ergo-TFQ-Balanced"
+  fetch TensorFold/Ergo-TFQ-Balanced "$MODEL" 445
+  if [ "$DRY" -eq 0 ]; then
+    nt=$(ls "$MODEL"/moe_L*.tffp5 2>/dev/null | wc -l | tr -d ' ')
+    nn=$(ls "$MODEL"/nonmoe-*-of-00011.safetensors 2>/dev/null | wc -l | tr -d ' ')
+    [ "$nt" = 63 ] || fail "$MODEL holds $nt of 63 moe_L*.tffp5 shards"
+    [ "$nn" = 11 ] || fail "$MODEL holds $nn of 11 nonmoe-*.safetensors shards"
+    [ -f "$MODEL/pw_v5_tables.bin" ] || fail "$MODEL is missing pw_v5_tables.bin"
+  fi
+else
+  [ -n "$MODEL" ] || MODEL="$MODELS/Amazon-FMR-Ergo"
+  fetch Amazon-FMR/Ergo "$MODEL" 620
+  if [ "$DRY" -eq 0 ]; then
+    n=$(ls "$MODEL"/model-*-of-00065.safetensors 2>/dev/null | wc -l | tr -d ' ')
+    [ "$n" = 65 ] || fail "$MODEL holds $n of the 65 weight shards"
+  fi
 fi
 
 # Mirror the 6 GB Ergo-dspark drafter to the 256 GB Mac over TB5 so TP=2 sharded DSpark runs across both GPUs!
@@ -227,10 +254,10 @@ else
   info "second Mac: Ergo-dspark already present at $DSPARK (TP=2 drafting enabled)"
 fi
 
-say "5. Writing ergo/pair.conf (174/82, chunk=4096, Q4 TP-DSpark)"
+say "5. Writing ergo/pair.conf ($FMT, $EXPERTS/$((256 - EXPERTS)), chunk=4096, Q$DSPARK_Q TP-DSpark)"
 if [ "$DRY" -eq 0 ]; then
   {
-    echo "# written by ergo/oneshot-ergo.sh (Champion v2.0) on $(date '+%Y-%m-%d %H:%M')"
+    echo "# written by ergo/oneshot-ergo.sh (v3.0-tfq-even, $FMT) on $(date '+%Y-%m-%d %H:%M')"
     echo "PEER=$PEER_TB"
     echo "MODEL=\"$MODEL\""
     echo "DSPARK=\"$DSPARK\""
@@ -284,6 +311,6 @@ case "$WHAT" in
     ;;
   conc)
     # shellcheck disable=SC2086
-    bash ergo/run_pair.sh conc ERGO_CONC_BENCH=1 ERGO_CONC_SLOTS=8 ERGO_DSPARK_SLOTS=8 "ERGO_DSPARK=$DSPARK" "ERGO_DSPARK_Q=$DSPARK_Q" $CHAMP_FLAGS
+    bash ergo/run_pair.sh conc ERGO_TP_EXPERTS=$EXPERTS ERGO_CHUNK=64 ERGO_CONC_BENCH=1 ERGO_CONC_SLOTS=8 ERGO_DSPARK_SLOTS=8 "ERGO_DSPARK=$DSPARK" "ERGO_DSPARK_Q=$DSPARK_Q" $CHAMP_FLAGS
     ;;
 esac
