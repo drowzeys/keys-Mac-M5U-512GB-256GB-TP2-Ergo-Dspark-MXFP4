@@ -26,4 +26,4 @@ What these runs suggest, one sample each, so not a benchmark:
 
 The scripted runs press the arrow keys toward each next gate through a debug hook added to a copy of the page; the
 files here do not contain the hook. Recordings of three of the runs are attached to the
-[`examples-alpine-line`](../../../../releases/tag/examples-alpine-line) release.
+[`examples-alpine-line`](https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/tag/examples-alpine-line) release.
