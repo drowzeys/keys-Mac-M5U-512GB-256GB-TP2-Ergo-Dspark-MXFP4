@@ -1,15 +1,19 @@
 #!/bin/bash
 # Amazon Ergo (MXFP4) on a 512 GB + 256 GB M5 Ultra pair behind TensorFold's native server (OpenAI API).
 #
-#   ergo/serve_pair.sh [--context N] [--port N] [--stop] [NAME=VALUE ...]
+#   ergo/serve_pair.sh [--context N] [--port N] [--no-dspark] [--stop] [NAME=VALUE ...]
 #
 # Run on the 512 GB Mac from the repository root, with ergo/pair.conf filled in (ergo/oneshot-ergo.sh writes it) and
 # after `zig build native -Doptimize=ReleaseFast`. The server answers on http://127.0.0.1:PORT/v1 (default 8040)
 # of the 512 GB Mac and runs until Ctrl-C or --stop. One request is served at a time; a follow-up turn reuses the
-# rows its prompt shares with the last request. Routing is stock (all 8 routed experts), sampling defaults come
-# from the model's generation_config.json (temperature 1.0, top_p 0.99), and there is no drafter yet.
-# Logs: run/serve-r0.log, run/serve-r1.log.
-# Nothing here uses sudo. Each rank runs under ergo/memguard.py.
+# rows its prompt shares with the last request.
+#
+# Routing is stock (all 8 routed experts). Sampling defaults come from the model's generation_config.json
+# (temperature 1.0, top_p 0.99); a sampled request that names no top_k draws among the 1,024 likeliest tokens
+# (ERGO_TOP_K=0: the whole vocabulary, about 13 ms a token slower). The Ergo-dspark drafter (DSPARK in pair.conf)
+# proposes up to eight tokens a round on the 512 GB Mac and the target verifies them; --no-dspark serves without
+# it. ERGO_DSPARK_FLOOR=0.5 (default) is the drafter confidence below which a draft is not sent to be verified.
+# Logs: run/serve-r0.log, run/serve-r1.log. Nothing here uses sudo. Each rank runs under ergo/memguard.py.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
@@ -17,13 +21,14 @@ CONF="${ERGO_PAIR_CONF:-$HERE/pair.conf}"
 [ -f "$CONF" ] || { echo "missing $CONF (copy ergo/pair.conf.example, or run ergo/oneshot-ergo.sh)"; exit 2; }
 # shellcheck disable=SC1090
 source "$CONF"
-CTX=32768; PORT=8040; STOP=0; EXTRA=""
+CTX=32768; PORT=8040; STOP=0; EXTRA=""; DRAFT=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --context) CTX="$2"; shift ;;
     --port) PORT="$2"; shift ;;
     --stop) STOP=1 ;;
-    -h|--help) sed -n 2,13p "$0"; exit 0 ;;
+    --no-dspark) DRAFT=0 ;;
+    -h|--help) sed -n 2,16p "$0"; exit 0 ;;
     *=*) EXTRA="$EXTRA $1" ;;
     *) echo "unknown option $1"; exit 2 ;;
   esac
@@ -37,6 +42,9 @@ if [ "$STOP" -eq 1 ]; then
   exit 0
 fi
 [ -x "$BIN" ] || { echo "build first: zig build native -Doptimize=ReleaseFast"; exit 2; }
+if pgrep -f "[t]ensorfold-native serve" >/dev/null || [ "$(pgrep -f "[e]rgo/serve_pair.sh" | grep -v "^$$\$" | wc -l | tr -d ' ')" -gt 1 ]; then
+  echo "a server or another serve_pair.sh is still running here; run ergo/serve_pair.sh --stop and wait for it to exit"; exit 2
+fi
 RUN="$ROOT/run"; mkdir -p "$RUN"
 LINK_PORT="${TP_PORT:-$(( 7900 + RANDOM % 2000 ))}"
 SHARD_PORT="${SHARD_PORT:-7496}"
@@ -77,7 +85,9 @@ trap '$SSH "$PEER" "pkill -f $PEER_DIR/tensorfold-native" 2>/dev/null || true' E
 sleep 1
 echo "starting; the model loads in about a minute. API: http://127.0.0.1:$PORT/v1  (log: $RUN/serve-r0.log)"
 set +e
-script -q /dev/null bash -c "env ERGO_TP_SETTINGS=$RUN/serve-tp0.json ERGO_TP_RANK=0 $COMMON '$BIN' serve '$MODEL' $ARGS --port $PORT & Q=\$!; python3 '$HERE/memguard.py' --pid \$Q --min-gb ${GUARD_A:-45} >'$RUN/serve-mg0.log' 2>&1 & G=\$!; wait \$Q; RC=\$?; kill \$G 2>/dev/null; exit \$RC" < /dev/null > "$RUN/serve-r0.log" 2>&1
+R0="$COMMON"
+[ "$DRAFT" -eq 1 ] && R0="$R0 ERGO_DSPARK=$DSPARK"
+script -q /dev/null bash -c "env ERGO_TP_SETTINGS=$RUN/serve-tp0.json ERGO_TP_RANK=0 $R0 '$BIN' serve '$MODEL' $ARGS --port $PORT & Q=\$!; python3 '$HERE/memguard.py' --pid \$Q --min-gb ${GUARD_A:-45} >'$RUN/serve-mg0.log' 2>&1 & G=\$!; wait \$Q; RC=\$?; kill \$G 2>/dev/null; exit \$RC" < /dev/null > "$RUN/serve-r0.log" 2>&1
 RC0=$?
 wait $P1
 echo "server ended: rank 0 exit $RC0"

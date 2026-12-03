@@ -15,6 +15,7 @@ const Host = struct {
     io: std.Io,
     model: *ergo.Model,
     be: *ergo.serve.Backend,
+    drafter: ?*ergo.dspark.Drafter = null,
     resident: ?Resident = null,
     warm: mtl.keepalive.Target = undefined,
     config: lanes.Config,
@@ -37,6 +38,7 @@ const Host = struct {
         h.config.deinit(h.gpa);
         if (h.resident) |*r| r.deinit();
         h.model.pair = null;
+        if (h.drafter) |d| d.deinit();
         h.be.deinit();
         if (h.mc) |mc| mc.deinit();
         h.model.deinit();
@@ -120,6 +122,23 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     h.follower = null;
     h.be = try ergo.serve.Backend.init(gpa, model, capacity);
     errdefer h.be.deinit();
+    if (envInt("ERGO_TOP_K")) |k| h.be.top_k = @intCast(@min(k, 262144));
+    h.drafter = null;
+    // ERGO_DSPARK=<Ergo-dspark folder>: the drafter, on the Mac that serves; ERGO_DSPARK_FLOOR (default 0.5, "off" for
+    // none): a draft is verified only while the drafter's running confidence stays at the floor or more
+    if (rank == 0) if (std.c.getenv("ERGO_DSPARK")) |dv| {
+        const ddir = std.mem.span(dv);
+        h.drafter = ergo.dspark.Drafter.init(gpa, io, model, ddir) catch |err| {
+            problem.* = try std.fmt.allocPrint(a, "ERGO_DSPARK={s}: the drafter cannot load ({s})", .{ ddir, @errorName(err) });
+            return null;
+        };
+        h.be.drafter = h.drafter;
+        h.be.floor = 0.5;
+        if (std.c.getenv("ERGO_DSPARK_FLOOR")) |fv| {
+            const text = std.mem.span(fv);
+            h.be.floor = if (std.mem.eql(u8, text, "off")) null else std.fmt.parseFloat(f64, text) catch 0.5;
+        }
+    };
     if (sp) |path| {
         std.log.info("ergo: rank {d} of 2 loaded; waiting for the other Mac over {s}", .{ rank, path });
         const mc = mcdma.McdmaPair.init(gpa, io, model.device, path, rank, @min(ergo.state.prompt_rows, 1024) * @as(usize, model.config.hidden) * 4) catch |err| {
@@ -142,6 +161,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
         try h.be.small.appendBuffers(gpa, &bufs);
         try h.be.big.appendBuffers(gpa, &bufs);
         try h.be.cache.appendBuffers(gpa, &bufs);
+        if (h.drafter) |d| try d.appendBuffers(gpa, &bufs);
         if (h.mc) |mc| try bufs.append(gpa, mc.wbuf);
         const limit: ?u64 = blk: {
             if (envInt("ERGO_LOAD_LIMIT_GB")) |gb| break :blk gb * (1 << 30);
@@ -162,7 +182,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
         try h.link.swap(std.mem.sliceAsBytes(&mine), std.mem.sliceAsBytes(&theirs));
     }
     std.log.info("ergo: Amazon Ergo (MXFP4) rank {d}/{d}, {d} layers, {d:.1} GiB of weights, context up to {d} tokens", .{ rank, @as(u32, if (two) 2 else 1), model.weights.layers.len, @as(f64, @floatFromInt(model.weights.resident_bytes)) / (1 << 30), window });
-    h.config = try lanes.Config.init(gpa, h.be.facts(), 1, 0);
+    h.config = try lanes.Config.init(gpa, h.be.facts(), if (h.drafter != null) ergo.state.window_rows else 1, if (h.drafter != null) 8 else 0);
     errdefer h.config.deinit(gpa);
     h.clock = .{ .io = io };
     const follows = two and rank == 1;

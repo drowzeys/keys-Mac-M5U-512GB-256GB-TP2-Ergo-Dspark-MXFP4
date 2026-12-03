@@ -1,0 +1,31 @@
+Build "Alpine Line": a downhill ski slalom game in 3D, as one self-contained HTML file. Use Three.js (imported as an ES module from a CDN) for the world and plain DOM for the HUD. Do not use image, model, or texture files: every mesh and texture is made in code. Google Fonts may be loaded. It should feel like a polished, sunny indie game, so put your effort into how it looks and how it feels to ski.
+
+LOOK
+- A bright winter day in the Alps: a deep blue sky, sparkling snow, snowy pine trees along the course, a wooden chalet at the finish, and a gondola crossing overhead.
+- The skier is a low-poly figure in a red jacket who leans into turns and crouches when tucking.
+- Skis leave curved tracks in the snow, and hard turns throw up snow spray.
+
+THE COURSE
+- A run of 20 slalom gates that alternate red and blue, set down a slope with two steeper sections and two jumps.
+- Missing a gate adds a 5-second penalty and shows a red "MISSED" flag in the HUD.
+- The finish line has a timing arch and a crowd of cheering spectators.
+
+SKIING
+- Speed builds with the slope and drops in turns. The skier carves: the harder the turn, the more speed it costs.
+- Tucking adds speed but makes turning slower.
+- Off a jump, the skier flies in an arc and lands with a short slide. Landing at a steep angle causes a tumble that costs two seconds.
+- Use a fixed-timestep simulation.
+
+CONTROLS
+- Left and Right arrows (or A and D) to turn, Down (or S) to tuck, and Space to pop off a jump.
+- Touch: hold the left or right side of the screen to turn.
+
+HUD AND STATES
+- A title screen with a slow fly-down of the course and a "Start" button, then a 3-2-1 countdown.
+- In the run: the timer, the speed in km/h, the gates passed out of 20, and split times at the two jumps.
+- A results card with the time, the penalties, the best time from localStorage, and "Ski again".
+- Sounds made with Web Audio: the carving swoosh, the wind that rises with speed, a cowbell at the finish, and the crowd.
+
+QUALITY BAR
+- Smooth on an integrated GPU, with no console errors and no placeholder art.
+- Every gate can be passed, and the course can be finished without a penalty.

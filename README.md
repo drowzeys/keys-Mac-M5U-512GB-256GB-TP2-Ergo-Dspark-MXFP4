@@ -4,6 +4,8 @@
 
 [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) is a 1.1-trillion-parameter Mixture-of-Experts model (64 layers, 256 experts/layer, 8 routed + 1 shared per token, ~55B active parameters, 583 GB MXFP4 on disk). This repository runs it natively across a **512 GB + 256 GB M5 Ultra Mac Studio pair** with TP-sharded [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark) speculative decoding, **no main weights stored on the 256 GB Mac's SSD** (streamed over 4× Thunderbolt 5 at ~60 s startup), and a **613 KB prebuilt ARM64 release bundle** so you can one-shot it without installing Zig or Xcode.
 
+**To serve it, use the [OpenAI API server](#openai-api-server-stock-routing-sampling-dspark)**: stock routing, the model's own sampling settings and the DSpark drafter. A complete game Ergo wrote through it, with the prompt and the other runs for comparison, is in [`ergo/examples/alpine-line`](ergo/examples/alpine-line).
+
 ---
 
 ## Champion v2.0 Speed Summary (Full 64 Layers, Measured 2026-12-02)
@@ -103,28 +105,49 @@ PROMPT=prose_chat.ids ergo/run_pair.sh sweep250k \
 
 ---
 
-## OpenAI API server (stock routing, sampling)
+## OpenAI API server: stock routing, sampling, DSpark
 
-`ergo/serve_pair.sh` runs the pair behind TensorFold's native server: `/v1/chat/completions` and `/v1/completions`,
-streaming, sampling, the model's chat template, and reuse of the cached prefix on a follow-up turn.
+This is the recipe to serve with. `ergo/serve_pair.sh` runs the pair behind TensorFold's native server:
+`/v1/chat/completions` and `/v1/completions`, streaming, sampling, the model's chat template, reuse of the cached
+prefix on a follow-up turn, and the Ergo-dspark drafter.
 
 ```bash
 zig build native -Doptimize=ReleaseFast          # Zig 0.17.0; the prebuilt bundle does not include the server yet
 ergo/serve_pair.sh --context 100000              # http://127.0.0.1:8040/v1 on the 512 GB Mac
+ergo/serve_pair.sh --context 100000 --no-dspark  # the same without the drafter
 ergo/serve_pair.sh --stop
 ```
 
-Measured on the full 64 layers (2026-12-02): loads in 64 s; 387.9 GiB and 191.7 GiB kept wired at a 100,000-token
-context; a short request decodes at about 23 tok/s greedy and 19 tok/s sampled. One long request, reasoning on,
-temperature 1.0 and top-p 0.99: 71,142 tokens in 4,062 s (17.5 tok/s), ending on the model's own stop with a
-complete 81 KB single-file 3D game that ran as generated.
+- **Routing** is stock: all 8 routed experts per token.
+- **Sampling** defaults to the model's own settings (temperature 1.0, top-p 0.99). A sampled request that names no
+  `top_k` draws among the 1,024 likeliest tokens; a draw over the whole 262,144-token vocabulary costs about 13 ms a
+  token here (`ERGO_TOP_K=0` restores it).
+- **DSpark** runs on the 512 GB Mac. It proposes up to eight tokens after the pending one, the target verifies them
+  in one window, and every token of the reply is the target's own draw. `ERGO_DSPARK_FLOOR` (default 0.5) is the
+  drafter confidence below which a draft is not sent to be verified.
+- **Use sampling.** With greedy decoding and reasoning on, one long request repeated a paragraph until an
+  80,000-token limit.
 
-Use sampling. With greedy decoding and reasoning on, the same request fell into a loop and repeated one paragraph
-until an 80,000-token limit.
+Measured on the full 64 layers (2026-12-03, 174/82 expert split, 100,000-token context; loads in about 64 s; 392 GiB
+and 192 GiB kept wired). 600 generated tokens per request, tok/s after the first token:
 
-What the server does not do yet: it serves one request at a time, has no DSpark drafter, and gives no logprobs. In a
-non-streamed reply the reasoning is not separated from the answer (a streamed reply separates them until the end).
-The server keeps the whole output head as stored on the 512 GB Mac, since sampling reads every logit.
+| Request | No drafter | With DSpark |
+|---|---:|---:|
+| Rust function, sampled (T 1.0, top-p 0.99) | 24.2 | **26.8** |
+| Rust function, greedy | 24.7 | **28.6** |
+| 300-word essay, sampled | 24.1 | 24.1 |
+| 300-word essay, greedy | 24.4 | 25.4 |
+
+One long request with reasoning on, sampled, with DSpark: 54,053 tokens in 2,284 s (**23.7 tok/s**), 55% of 36,555
+drafts accepted over 33,949 rounds, ending on the model's own stop. The same request before the top-k default and
+without the drafter: 71,142 tokens at 17.5 tok/s. Both replies and the games they contain are in
+[`ergo/examples/alpine-line`](ergo/examples/alpine-line).
+
+What the server does not do yet: it serves one request at a time and gives no logprobs. In a non-streamed reply the
+reasoning is not separated from the answer (a streamed reply separates them until the end). A drafted window's rows
+take other kernels than a one-row step, so a drafted greedy reply can differ from an undrafted one. The server keeps
+the whole output head as stored on the 512 GB Mac, since sampling reads every logit; the test driver's faster figures
+above use two 8-bit halves of the head and greedy decoding.
 
 ---
 
