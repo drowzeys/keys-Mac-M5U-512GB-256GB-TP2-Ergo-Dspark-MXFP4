@@ -1104,3 +1104,474 @@ kernel void ergo_tfq5_down_gemm_r6(
     threadgroup half             sm_w[32u * 136u];
     ergo_tfq5_gemm_dispatch_r6<false>(X, W, scales, su_sv, lut_fp16, descs, slots, nslots, pairs, Y, a, gid, sg, lane, sm_buf, sm_w);
 }
+
+// ============================================================================
+// 3. Zero-TG-Memory, Zero-Barrier, Split-K + FP32-LUT TFQ5 Decode/Verify (r6)
+//    - Pre-computes X_rot = FWHT-128(su * X) ONCE per active pair (eliminates 32x/64x redundant FWHT)
+//    - Main kernel uses 0 bytes TG mem, 0 barriers, constant float* LUT + device float2 X_rot (zero f16<->f32 casts!)
+//    - Split-K saturates all 80 M5 Ultra cores even when only 3-5 experts are active (n=1 plain decode!)
+// ============================================================================
+struct ErgoTfq5SplitArgs {
+    uint K;
+    uint N;
+    uint topk;
+    uint first;
+    uint ksplit;
+    uint total_pairs;
+    uint pad0;
+    uint pad1;
+};
+
+template <bool IS_UP>
+inline void ergo_tfq5_fwht_x_impl(
+    const device bfloat* X,
+    const device half* su_sv,
+    const device Tfq5ExpertDesc* descs,
+    const device uint* slots,
+    const device uint* nslots,
+    const device uint* pairs,
+    const device uint* tids,
+    device float* X_rot,
+    constant ErgoTfq5SplitArgs& a,
+    uint2 gid,
+    ushort lane
+) {
+    const uint ns = nslots[0];
+    if (ns == 0u) return;
+    const uint active = slots[3u * (ns - 1u) + 1u] + slots[3u * (ns - 1u) + 2u];
+    const uint pos = gid.y;
+    if (pos >= active) return;
+    const uint c0 = gid.x * 128u;
+    if (c0 >= a.K) return;
+
+    const uint e = tids[pairs[pos]] - a.first;
+    const Tfq5ExpertDesc desc = descs[e];
+    const uint xr = IS_UP ? (pairs[pos] / a.topk) : pos;
+    float4 vx = tfq5_load4_bf16(X + ulong(xr) * a.K, c0, lane);
+    if (((desc.flags & TFQ5_FLAG_HAS_SU) != 0u) && (desc.su_off != TFQ5_NO_VEC)) {
+        const device half* su_ptr = su_sv + desc.su_off;
+        vx.x *= float(su_ptr[c0 + lane +  0u]);
+        vx.y *= float(su_ptr[c0 + lane + 32u]);
+        vx.z *= float(su_ptr[c0 + lane + 64u]);
+        vx.w *= float(su_ptr[c0 + lane + 96u]);
+    }
+    tfq5_fwht128_simd4(vx, lane);
+    device float* dst = X_rot + ulong(pos) * a.K + c0;
+    dst[lane +  0u] = vx.x;
+    dst[lane + 32u] = vx.y;
+    dst[lane + 64u] = vx.z;
+    dst[lane + 96u] = vx.w;
+}
+
+kernel void ergo_tfq5_fwht_x_up(
+    const device bfloat* X             [[buffer(0)]],
+    const device half* su_sv           [[buffer(1)]],
+    const device Tfq5ExpertDesc* descs [[buffer(2)]],
+    const device uint* slots           [[buffer(3)]],
+    const device uint* nslots          [[buffer(4)]],
+    const device uint* pairs           [[buffer(5)]],
+    const device uint* tids            [[buffer(6)]],
+    device float* X_rot                [[buffer(7)]],
+    constant ErgoTfq5SplitArgs& a      [[buffer(8)]],
+    uint2 gid                          [[threadgroup_position_in_grid]],
+    ushort lane                        [[thread_index_in_simdgroup]]
+) {
+    ergo_tfq5_fwht_x_impl<true>(X, su_sv, descs, slots, nslots, pairs, tids, X_rot, a, gid, lane);
+}
+
+kernel void ergo_tfq5_fwht_x_down(
+    const device bfloat* X             [[buffer(0)]],
+    const device half* su_sv           [[buffer(1)]],
+    const device Tfq5ExpertDesc* descs [[buffer(2)]],
+    const device uint* slots           [[buffer(3)]],
+    const device uint* nslots          [[buffer(4)]],
+    const device uint* pairs           [[buffer(5)]],
+    const device uint* tids            [[buffer(6)]],
+    device float* X_rot                [[buffer(7)]],
+    constant ErgoTfq5SplitArgs& a      [[buffer(8)]],
+    uint2 gid                          [[threadgroup_position_in_grid]],
+    ushort lane                        [[thread_index_in_simdgroup]]
+) {
+    ergo_tfq5_fwht_x_impl<false>(X, su_sv, descs, slots, nslots, pairs, tids, X_rot, a, gid, lane);
+}
+
+inline void tfq5_decode_r6_f32(
+    const device uint* tw_ptr, constant float* lut_f32,
+    ushort lane, ushort widx, ushort widx_m1, uint off,
+    thread float (&wv)[8]
+) {
+    const uint t0 = (lane == 0u) ? 0x00005A5Au : tw_ptr[widx_m1];
+    const uint t1 = tw_ptr[widx];
+    const uint t2 = (lane < 31u) ? tw_ptr[widx + 1u] : 0u;
+    const ulong hi = (ulong(t0) << 32) | ulong(t1);
+    const ulong bits = (hi << off) | ((ulong(t2) << off) >> 32);
+    TFQ5_UNROLL for (uint pair = 0u; pair < 4u; ++pair) {
+        const uint se = uint((bits >> (48u - pair * 6u)) & 0xFFFFul);
+        const uint so = uint((bits >> (45u - pair * 6u)) & 0xFFFFul);
+        wv[2u * pair + 0u] = lut_f32[(se * 0x61C88647u) >> 21];
+        wv[2u * pair + 1u] = lut_f32[(so * 0x61C88647u) >> 21];
+    }
+}
+
+// Grid: (N / 64, max_slots, ksplit) of 128 threads (4 independent simdgroups, 0 TG mem, 0 barriers!)
+kernel void ergo_tfq5_splitk_r6(
+    const device float* X_rot          [[buffer(0)]],
+    const device uint* W               [[buffer(1)]],
+    const device half* scales          [[buffer(2)]],
+    constant float* lut_f32            [[buffer(3)]],
+    const device Tfq5ExpertDesc* descs [[buffer(4)]],
+    const device uint* slots           [[buffer(5)]],
+    const device uint* nslots          [[buffer(6)]],
+    device float* part                 [[buffer(7)]],
+    constant ErgoTfq5SplitArgs& a      [[buffer(8)]],
+    uint3 gid                          [[threadgroup_position_in_grid]],
+    ushort sg                          [[simdgroup_index_in_threadgroup]],
+    ushort lane                        [[thread_index_in_simdgroup]]
+) {
+    const uint slot = gid.y;
+    if (slot >= nslots[0]) return;
+    const uint global_tr = gid.x * 4u + uint(sg);
+    const uint rb = global_tr >> 3;
+    const uint tr = global_tr & 7u;
+    if (rb * 128u >= a.N) return;
+
+    const uint kp = gid.z;
+    const uint n_bc = a.K >> 7;
+    const uint bc_start = (kp * n_bc) / a.ksplit;
+    const uint bc_end   = ((kp + 1u) * n_bc) / a.ksplit;
+
+    const uint e = slots[3u * slot] - a.first;
+    const uint base = slots[3u * slot + 1u];
+    const uint cnt = slots[3u * slot + 2u];
+    const Tfq5ExpertDesc desc = descs[e];
+    const device uint* W_rb = W + desc.word_off + ulong(rb) * n_bc * (64ul * 24ul);
+    const device half* sc_row = scales + ulong(desc.sc_off) + ulong(rb) * n_bc;
+
+    const uint b0_l = 19u + 24u * uint(lane);
+    const ushort widx = ushort(b0_l >> 5);
+    const ushort widx_m1 = (widx > 0u) ? (widx - 1u) : 0u;
+    const uint off = b0_l & 31u;
+    const uint g = uint(lane) >> 2;
+    const uint t = (uint(lane) & 3u) << 1;
+
+    for (uint b0 = 0u; b0 < cnt; b0 += 4u) {
+        const uint bn = min(4u, cnt - b0);
+        if (bn == 1u) {
+            float acc_lo = 0.0f, acc_hi = 0.0f;
+            const device float* x_row = X_rot + ulong(base + b0) * a.K;
+            for (uint bc = bc_start; bc < bc_end; ++bc) {
+                const ulong blk_w = ulong(bc) * (64ul * 24ul);
+                const device float* x_bc = x_row + bc * 128u + t;
+                float blk_lo = 0.0f, blk_hi = 0.0f;
+                TFQ5_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+                    const device uint* tw_ptr = W_rb + blk_w + ulong(8u * tc8 + tr) * 24ul;
+                    float wv[8];
+                    tfq5_decode_r6_f32(tw_ptr, lut_f32, lane, widx, widx_m1, off, wv);
+                    const device float* xp = x_bc + tc8 * 16u;
+                    const float2 x01 = *(const device float2*)(xp);
+                    const float2 x23 = *(const device float2*)(xp + 8u);
+                    blk_lo = fma(wv[0], x01.x, fma(wv[1], x01.y, fma(wv[2], x23.x, fma(wv[3], x23.y, blk_lo))));
+                    blk_hi = fma(wv[4], x01.x, fma(wv[5], x01.y, fma(wv[6], x23.x, fma(wv[7], x23.y, blk_hi))));
+                }
+                const float fsc = float(sc_row[bc]);
+                acc_lo = fma(blk_lo, fsc, acc_lo);
+                acc_hi = fma(blk_hi, fsc, acc_hi);
+            }
+            acc_lo += simd_shuffle_xor(acc_lo, 1); acc_lo += simd_shuffle_xor(acc_lo, 2);
+            acc_hi += simd_shuffle_xor(acc_hi, 1); acc_hi += simd_shuffle_xor(acc_hi, 2);
+            if ((lane & 3u) == 0u) {
+                device float* dst = part + (ulong(kp) * a.total_pairs + (base + b0)) * a.N + rb * 128u + tr * 16u;
+                dst[g]      = acc_lo;
+                dst[g + 8u] = acc_hi;
+            }
+        } else {
+            float acc_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float acc_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const device float* xr[4];
+            for (uint m = 0u; m < bn; ++m) xr[m] = X_rot + ulong(base + b0 + m) * a.K;
+            for (uint bc = bc_start; bc < bc_end; ++bc) {
+                const ulong blk_w = ulong(bc) * (64ul * 24ul);
+                float blk_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float blk_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                TFQ5_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+                    const device uint* tw_ptr = W_rb + blk_w + ulong(8u * tc8 + tr) * 24ul;
+                    float wv[8];
+                    tfq5_decode_r6_f32(tw_ptr, lut_f32, lane, widx, widx_m1, off, wv);
+                    const uint xoff = bc * 128u + tc8 * 16u + t;
+                    for (uint m = 0u; m < bn; ++m) {
+                        const device float* xp = xr[m] + xoff;
+                        const float2 x01 = *(const device float2*)(xp);
+                        const float2 x23 = *(const device float2*)(xp + 8u);
+                        blk_lo[m] = fma(wv[0], x01.x, fma(wv[1], x01.y, fma(wv[2], x23.x, fma(wv[3], x23.y, blk_lo[m]))));
+                        blk_hi[m] = fma(wv[4], x01.x, fma(wv[5], x01.y, fma(wv[6], x23.x, fma(wv[7], x23.y, blk_hi[m]))));
+                    }
+                }
+                const float fsc = float(sc_row[bc]);
+                for (uint m = 0u; m < bn; ++m) {
+                    acc_lo[m] = fma(blk_lo[m], fsc, acc_lo[m]);
+                    acc_hi[m] = fma(blk_hi[m], fsc, acc_hi[m]);
+                }
+            }
+            for (uint m = 0u; m < bn; ++m) {
+                float lo = acc_lo[m], hi = acc_hi[m];
+                lo += simd_shuffle_xor(lo, 1); lo += simd_shuffle_xor(lo, 2);
+                hi += simd_shuffle_xor(hi, 1); hi += simd_shuffle_xor(hi, 2);
+                if ((lane & 3u) == 0u) {
+                    device float* dst = part + (ulong(kp) * a.total_pairs + (base + b0 + m)) * a.N + rb * 128u + tr * 16u;
+                    dst[g]      = lo;
+                    dst[g + 8u] = hi;
+                }
+            }
+        }
+    }
+}
+
+template <bool IS_UP>
+inline void ergo_tfq5_reduce_y_impl(
+    const device float* part,
+    const device half* su_sv,
+    const device Tfq5ExpertDesc* descs,
+    const device uint* slots,
+    const device uint* nslots,
+    const device uint* pairs,
+    const device uint* tids,
+    device bfloat* Y,
+    constant ErgoTfq5SplitArgs& a,
+    uint2 gid,
+    ushort lane
+) {
+    const uint ns = nslots[0];
+    if (ns == 0u) return;
+    const uint active = slots[3u * (ns - 1u) + 1u] + slots[3u * (ns - 1u) + 2u];
+    const uint pos = gid.y;
+    if (pos >= active) return;
+    const uint r0 = gid.x * 128u;
+    if (r0 >= a.N) return;
+
+    float4 v = float4(0.0f);
+    const ulong plane = ulong(a.total_pairs) * a.N;
+    const ulong base_off = ulong(pos) * a.N + r0;
+    for (uint kp = 0u; kp < a.ksplit; ++kp) {
+        const device float* p = part + ulong(kp) * plane + base_off;
+        v += float4(p[lane], p[lane + 32u], p[lane + 64u], p[lane + 96u]);
+    }
+    tfq5_fwht128_simd4(v, lane);
+    const uint e = tids[pairs[pos]] - a.first;
+    const Tfq5ExpertDesc desc = descs[e];
+    if (((desc.flags & TFQ5_FLAG_HAS_SV) != 0u) && (desc.sv_off != TFQ5_NO_VEC)) {
+        const device half* sv_ptr = su_sv + desc.sv_off;
+        v.x *= float(sv_ptr[r0 + lane +  0u]);
+        v.y *= float(sv_ptr[r0 + lane + 32u]);
+        v.z *= float(sv_ptr[r0 + lane + 64u]);
+        v.w *= float(sv_ptr[r0 + lane + 96u]);
+    }
+    tfq5_store4_bf16(Y + ulong(pos) * a.N, r0, lane, v, IS_UP);
+}
+
+kernel void ergo_tfq5_reduce_y_up(
+    const device float* part           [[buffer(0)]],
+    const device half* su_sv           [[buffer(1)]],
+    const device Tfq5ExpertDesc* descs [[buffer(2)]],
+    const device uint* slots           [[buffer(3)]],
+    const device uint* nslots          [[buffer(4)]],
+    const device uint* pairs           [[buffer(5)]],
+    const device uint* tids            [[buffer(6)]],
+    device bfloat* Y                   [[buffer(7)]],
+    constant ErgoTfq5SplitArgs& a      [[buffer(8)]],
+    uint2 gid                          [[threadgroup_position_in_grid]],
+    ushort lane                        [[thread_index_in_simdgroup]]
+) {
+    ergo_tfq5_reduce_y_impl<true>(part, su_sv, descs, slots, nslots, pairs, tids, Y, a, gid, lane);
+}
+
+// Grid: (N / 16, max_slots, ksplit) of 32 threads (1 simdgroup/TG, 4 KiB fp16 LUT, 0 TG mem, 0 barriers!)
+kernel void ergo_tfq5_splitk_r6_h32(
+    const device float* X_rot          [[buffer(0)]],
+    const device uint* W               [[buffer(1)]],
+    const device half* scales          [[buffer(2)]],
+    constant half* lut_fp16            [[buffer(3)]],
+    const device Tfq5ExpertDesc* descs [[buffer(4)]],
+    const device uint* slots           [[buffer(5)]],
+    const device uint* nslots          [[buffer(6)]],
+    device float* part                 [[buffer(7)]],
+    constant ErgoTfq5SplitArgs& a      [[buffer(8)]],
+    uint3 gid                          [[threadgroup_position_in_grid]],
+    ushort lane                        [[thread_index_in_simdgroup]]
+) {
+    const uint slot = gid.y;
+    if (slot >= nslots[0]) return;
+    const uint global_tr = gid.x;
+    const uint rb = global_tr >> 3;
+    const uint tr = global_tr & 7u;
+    if (rb * 128u >= a.N) return;
+
+    const uint kp = gid.z;
+    const uint n_bc = a.K >> 7;
+    const uint bc_start = (kp * n_bc) / a.ksplit;
+    const uint bc_end   = ((kp + 1u) * n_bc) / a.ksplit;
+
+    const uint e = slots[3u * slot] - a.first;
+    const uint base = slots[3u * slot + 1u];
+    const uint cnt = slots[3u * slot + 2u];
+    const Tfq5ExpertDesc desc = descs[e];
+    const device uint* W_rb = W + desc.word_off + ulong(rb) * n_bc * (64ul * 24ul);
+    const device half* sc_row = scales + ulong(desc.sc_off) + ulong(rb) * n_bc;
+
+    const uint b0_l = 19u + 24u * uint(lane);
+    const ushort widx = ushort(b0_l >> 5);
+    const ushort widx_m1 = (widx > 0u) ? (widx - 1u) : 0u;
+    const uint off = b0_l & 31u;
+    const uint g = uint(lane) >> 2;
+    const uint t = (uint(lane) & 3u) << 1;
+
+    for (uint b0 = 0u; b0 < cnt; b0 += 4u) {
+        const uint bn = min(4u, cnt - b0);
+        if (bn == 1u) {
+            float acc_lo = 0.0f, acc_hi = 0.0f;
+            const device float* x_row = X_rot + ulong(base + b0) * a.K;
+            for (uint bc = bc_start; bc < bc_end; ++bc) {
+                const ulong blk_w = ulong(bc) * (64ul * 24ul);
+                const device float* x_bc = x_row + bc * 128u + t;
+                float blk_lo = 0.0f, blk_hi = 0.0f;
+                TFQ5_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+                    const device uint* tw_ptr = W_rb + blk_w + ulong(8u * tc8 + tr) * 24ul;
+                    half wv[8];
+                    tfq5_decode_r6_fast(tw_ptr, lut_fp16, lane, widx, widx_m1, off, wv);
+                    const device float* xp = x_bc + tc8 * 16u;
+                    const float2 x01 = *(const device float2*)(xp);
+                    const float2 x23 = *(const device float2*)(xp + 8u);
+                    blk_lo = fma(float(wv[0]), x01.x, fma(float(wv[1]), x01.y, fma(float(wv[2]), x23.x, fma(float(wv[3]), x23.y, blk_lo))));
+                    blk_hi = fma(float(wv[4]), x01.x, fma(float(wv[5]), x01.y, fma(float(wv[6]), x23.x, fma(float(wv[7]), x23.y, blk_hi))));
+                }
+                const float fsc = float(sc_row[bc]);
+                acc_lo = fma(blk_lo, fsc, acc_lo);
+                acc_hi = fma(blk_hi, fsc, acc_hi);
+            }
+            acc_lo += simd_shuffle_xor(acc_lo, 1); acc_lo += simd_shuffle_xor(acc_lo, 2);
+            acc_hi += simd_shuffle_xor(acc_hi, 1); acc_hi += simd_shuffle_xor(acc_hi, 2);
+            if ((lane & 3u) == 0u) {
+                device float* dst = part + (ulong(kp) * a.total_pairs + (base + b0)) * a.N + rb * 128u + tr * 16u;
+                dst[g]      = acc_lo;
+                dst[g + 8u] = acc_hi;
+            }
+        } else {
+            float acc_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float acc_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const device float* xr[4];
+            for (uint m = 0u; m < bn; ++m) xr[m] = X_rot + ulong(base + b0 + m) * a.K;
+            for (uint bc = bc_start; bc < bc_end; ++bc) {
+                const ulong blk_w = ulong(bc) * (64ul * 24ul);
+                float blk_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float blk_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                TFQ5_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+                    const device uint* tw_ptr = W_rb + blk_w + ulong(8u * tc8 + tr) * 24ul;
+                    half wv[8];
+                    tfq5_decode_r6_fast(tw_ptr, lut_fp16, lane, widx, widx_m1, off, wv);
+                    const float w0 = float(wv[0]), w1 = float(wv[1]), w2 = float(wv[2]), w3 = float(wv[3]);
+                    const float w4 = float(wv[4]), w5 = float(wv[5]), w6 = float(wv[6]), w7 = float(wv[7]);
+                    const uint xoff = bc * 128u + tc8 * 16u + t;
+                    for (uint m = 0u; m < bn; ++m) {
+                        const device float* xp = xr[m] + xoff;
+                        const float2 x01 = *(const device float2*)(xp);
+                        const float2 x23 = *(const device float2*)(xp + 8u);
+                        blk_lo[m] = fma(w0, x01.x, fma(w1, x01.y, fma(w2, x23.x, fma(w3, x23.y, blk_lo[m]))));
+                        blk_hi[m] = fma(w4, x01.x, fma(w5, x01.y, fma(w6, x23.x, fma(w7, x23.y, blk_hi[m]))));
+                    }
+                }
+                const float fsc = float(sc_row[bc]);
+                for (uint m = 0u; m < bn; ++m) {
+                    acc_lo[m] = fma(blk_lo[m], fsc, acc_lo[m]);
+                    acc_hi[m] = fma(blk_hi[m], fsc, acc_hi[m]);
+                }
+            }
+            for (uint m = 0u; m < bn; ++m) {
+                float lo = acc_lo[m], hi = acc_hi[m];
+                lo += simd_shuffle_xor(lo, 1); lo += simd_shuffle_xor(lo, 2);
+                hi += simd_shuffle_xor(hi, 1); hi += simd_shuffle_xor(hi, 2);
+                if ((lane & 3u) == 0u) {
+                    device float* dst = part + (ulong(kp) * a.total_pairs + (base + b0 + m)) * a.N + rb * 128u + tr * 16u;
+                    dst[g]      = lo;
+                    dst[g + 8u] = hi;
+                }
+            }
+        }
+    }
+}
+
+// Fused UP reduce + inv-FWHT + sv_up + bf16 ReLU^2 + su_down + FWHT -> X_rot for DOWN!
+// Eliminates 1 dispatch, 1 barrier, and the full xp_act DRAM write/read per layer.
+kernel void ergo_tfq5_up_to_down_xrot(
+    const device float* part              [[buffer(0)]],
+    const device half* su_sv              [[buffer(1)]],
+    const device Tfq5ExpertDesc* up_descs [[buffer(2)]],
+    const device Tfq5ExpertDesc* dn_descs [[buffer(3)]],
+    const device uint* slots              [[buffer(4)]],
+    const device uint* nslots             [[buffer(5)]],
+    const device uint* pairs              [[buffer(6)]],
+    const device uint* tids               [[buffer(7)]],
+    device float* X_rot                   [[buffer(8)]],
+    constant ErgoTfq5SplitArgs& a         [[buffer(9)]],
+    uint2 gid                             [[threadgroup_position_in_grid]],
+    ushort lane                           [[thread_index_in_simdgroup]]
+) {
+    const uint ns = nslots[0];
+    if (ns == 0u) return;
+    const uint active = slots[3u * (ns - 1u) + 1u] + slots[3u * (ns - 1u) + 2u];
+    const uint pos = gid.y;
+    if (pos >= active) return;
+    const uint r0 = gid.x * 128u;
+    if (r0 >= a.N) return;
+
+    float4 v = float4(0.0f);
+    const ulong plane = ulong(a.total_pairs) * a.N;
+    const ulong base_off = ulong(pos) * a.N + r0;
+    for (uint kp = 0u; kp < a.ksplit; ++kp) {
+        const device float* p = part + ulong(kp) * plane + base_off;
+        v += float4(p[lane], p[lane + 32u], p[lane + 64u], p[lane + 96u]);
+    }
+    tfq5_fwht128_simd4(v, lane);
+    const uint e = tids[pairs[pos]] - a.first;
+    const Tfq5ExpertDesc ud = up_descs[e];
+    if (((ud.flags & TFQ5_FLAG_HAS_SV) != 0u) && (ud.sv_off != TFQ5_NO_VEC)) {
+        const device half* sv_ptr = su_sv + ud.sv_off;
+        v.x *= float(sv_ptr[r0 + lane +  0u]);
+        v.y *= float(sv_ptr[r0 + lane + 32u]);
+        v.z *= float(sv_ptr[r0 + lane + 64u]);
+        v.w *= float(sv_ptr[r0 + lane + 96u]);
+    }
+    // Exact bf16 ReLU^2 + bf16 rounding to match unfused xp_act path bit-for-bit
+    float4 r = max(float4(float(bfloat(v.x)), float(bfloat(v.y)), float(bfloat(v.z)), float(bfloat(v.w))), float4(0.0f));
+    v = r * r;
+    v = float4(float(bfloat(v.x)), float(bfloat(v.y)), float(bfloat(v.z)), float(bfloat(v.w)));
+
+    const Tfq5ExpertDesc dd = dn_descs[e];
+    if (((dd.flags & TFQ5_FLAG_HAS_SU) != 0u) && (dd.su_off != TFQ5_NO_VEC)) {
+        const device half* su_ptr = su_sv + dd.su_off;
+        v.x *= float(su_ptr[r0 + lane +  0u]);
+        v.y *= float(su_ptr[r0 + lane + 32u]);
+        v.z *= float(su_ptr[r0 + lane + 64u]);
+        v.w *= float(su_ptr[r0 + lane + 96u]);
+    }
+    tfq5_fwht128_simd4(v, lane);
+    device float* dst = X_rot + ulong(pos) * a.N + r0;
+    dst[lane +  0u] = v.x;
+    dst[lane + 32u] = v.y;
+    dst[lane + 64u] = v.z;
+    dst[lane + 96u] = v.w;
+}
+
+kernel void ergo_tfq5_reduce_y_down(
+    const device float* part           [[buffer(0)]],
+    const device half* su_sv           [[buffer(1)]],
+    const device Tfq5ExpertDesc* descs [[buffer(2)]],
+    const device uint* slots           [[buffer(3)]],
+    const device uint* nslots          [[buffer(4)]],
+    const device uint* pairs           [[buffer(5)]],
+    const device uint* tids            [[buffer(6)]],
+    device bfloat* Y                   [[buffer(7)]],
+    constant ErgoTfq5SplitArgs& a      [[buffer(8)]],
+    uint2 gid                          [[threadgroup_position_in_grid]],
+    ushort lane                        [[thread_index_in_simdgroup]]
+) {
+    ergo_tfq5_reduce_y_impl<false>(part, su_sv, descs, slots, nslots, pairs, tids, Y, a, gid, lane);
+}

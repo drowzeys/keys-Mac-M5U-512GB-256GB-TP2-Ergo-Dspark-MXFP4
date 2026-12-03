@@ -110,6 +110,7 @@ pub const Backend = struct {
     top_k: u32 = 1024,
     held: [8]u32 = @splat(0),
     chance: [8]f64 = @splat(0),
+    raw_conf: [8]f32 = @splat(0),
     nheld: usize = 0,
     absorbed: usize = 0,
     tap_start: usize = 0,
@@ -117,6 +118,15 @@ pub const Backend = struct {
     rounds: u64 = 0,
     drafted: u64 = 0,
     accepted: u64 = 0,
+    /// 2-bucket online martingale calibration + concave Bayes depth selector for TFQ5.
+    auto_bayes: bool = false,
+    cal0_acc: f64 = 3.0,
+    cal0_pred: f64 = 3.0,
+    calt_acc: f64 = 3.0,
+    calt_pred: f64 = 3.0,
+    last_kd: usize = 0,
+    last_acc: usize = 0,
+    have_obs: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, model: *Model, capacity: usize) !*Backend {
         const c = &model.config;
@@ -317,6 +327,13 @@ pub const Backend = struct {
             try self.tell(op_drafter_len, common, 0, 0, 0);
             self.absorbed = common;
             self.nheld = 0;
+            self.cal0_acc = 3.0;
+            self.cal0_pred = 3.0;
+            self.calt_acc = 3.0;
+            self.calt_pred = 3.0;
+            self.last_kd = 0;
+            self.last_acc = 0;
+            self.have_obs = false;
         }
         self.rows.shrinkRetainingCapacity(common);
         self.reused = common;
@@ -394,6 +411,9 @@ pub const Backend = struct {
         self.rounds += 1;
         self.drafted += n - 1;
         self.accepted += n - 1; // keep (called when a window is cut) takes back the rejected
+        self.last_kd = n - 1;
+        self.last_acc = n - 1;
+        self.have_obs = (n > 1);
         for (ids[0..n]) |t| if (t >= vocab) return error.InvalidErgoToken;
         const sc = try self.step(ids[0..n], self.cache.len, true, true);
         try self.rows.appendSlice(self.gpa, ids[0..n]);
@@ -417,7 +437,9 @@ pub const Backend = struct {
             for (path, 0..) |r, i| if (r != i) return error.UnsupportedErgoWindow;
             if (path.len == 0 or path.len > w.rows() or w.rows() > self.cache.len) return error.UnsupportedErgoWindow;
             self.cache.len = self.cache.len - w.rows() + path.len;
-            self.accepted -= w.rows() - path.len;
+            const rej = w.rows() - path.len;
+            self.accepted -= rej;
+            if (self.have_obs and rej <= self.last_acc) self.last_acc -= rej;
             self.rows.shrinkRetainingCapacity(self.cache.len);
         }
     }
@@ -440,6 +462,18 @@ pub const Backend = struct {
                 try self.absorb(&self.small, self.absorbed - self.tap_start, self.absorbed, len - self.absorbed);
                 self.absorbed = len;
             }
+            if (self.have_obs and self.last_kd > 0) {
+                self.cal0_acc = self.cal0_acc * 0.88 + (if (self.last_acc >= 1) @as(f64, 1.0) else 0.0);
+                self.cal0_pred = self.cal0_pred * 0.88 + @as(f64, self.raw_conf[0]);
+                if (self.last_acc >= 1 and self.last_kd > 1) {
+                    const obs_end = @min(self.last_acc + 1, self.last_kd);
+                    var pred_t: f64 = 0;
+                    for (1..obs_end) |j| pred_t += @as(f64, self.raw_conf[j]);
+                    self.calt_acc = self.calt_acc * 0.88 + @as(f64, @floatFromInt(self.last_acc - 1));
+                    self.calt_pred = self.calt_pred * 0.88 + pred_t;
+                }
+                self.have_obs = false;
+            }
             if (r.depth == 0) continue;
             if (r.position != len + 1) return error.InvalidErgoPosition;
             const anchor: u32 = if (r.follow.len > 0) r.follow[r.follow.len - 1] else switch (r.first orelse return error.NoFirstToken) {
@@ -451,13 +485,44 @@ pub const Backend = struct {
             try self.tell(op_draft, len, 0, 0, anchor);
             try d.draft(anchor, len, &toks, &conf);
             const depth = @min(@as(usize, r.depth), 8, st.window_rows - 1);
-            var run: f64 = 1;
-            for (0..depth) |k| {
-                run *= @as(f64, conf[k]);
-                self.held[k] = toks[k];
-                self.chance[k] = run;
+            const is_tfq = self.model.config.is_tfq5;
+            const cal0: f64 = if (is_tfq) std.math.clamp(self.cal0_acc / @max(self.cal0_pred, 1e-3), 0.45, 1.20) else 1.0;
+            const cal_t: f64 = if (is_tfq) std.math.clamp(self.calt_acc / @max(self.calt_pred, 1e-3), 0.35, 1.35) else 1.0;
+            if (is_tfq and self.auto_bayes) {
+                const base_ms: f64 = 52.5;
+                const slope_ms: f64 = 16.8;
+                const curve_ms: f64 = 0.70;
+                var best_k: usize = 0;
+                var best_tps: f64 = 1.0 / base_ms;
+                var prod: f64 = 1.0;
+                var etok: f64 = 1.0;
+                for (0..depth) |k| {
+                    self.raw_conf[k] = conf[k];
+                    self.held[k] = toks[k];
+                    const c_j = if (k == 0) cal0 else cal_t;
+                    prod *= std.math.clamp(@as(f64, conf[k]) * c_j, 0.0, 0.995);
+                    etok += prod;
+                    const kf: f64 = @floatFromInt(k + 1);
+                    const cost = @max(base_ms + slope_ms * kf - 0.5 * curve_ms * kf * (kf - 1.0), base_ms);
+                    const tps = etok / cost;
+                    if (tps > best_tps) {
+                        best_tps = tps;
+                        best_k = k + 1;
+                    }
+                }
+                for (0..depth) |k| self.chance[k] = if (k < best_k) 1.0 else 0.0;
+                self.nheld = best_k;
+            } else {
+                var run: f64 = 1;
+                for (0..depth) |k| {
+                    self.raw_conf[k] = conf[k];
+                    const c_j = if (k == 0) cal0 else cal_t;
+                    run *= std.math.clamp(@as(f64, conf[k]) * c_j, 0.0, 0.995);
+                    self.held[k] = toks[k];
+                    self.chance[k] = run;
+                }
+                self.nheld = depth;
             }
-            self.nheld = depth;
         }
     }
 

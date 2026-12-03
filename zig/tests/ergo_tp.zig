@@ -77,17 +77,22 @@ fn digest(bytes: []const u8) u64 {
 }
 
 
-fn pickBayesDepth(confs: []const f32, max_k: usize, base_ms: f64, slope_ms: f64) usize {
-    // Maximize E[tokens(k)] / (base_ms + slope_ms * k) over k in 0..max_k
+fn pickBayesDepth(confs: []const f32, max_k: usize, base_ms: f64, slope_ms: f64, curve_ms: f64, cal0: f64, cal_t: f64) usize {
+    // Maximize E[tokens(k)] / (base_ms + slope_ms * k - 0.5 * curve_ms * k * (k - 1)) over k in 0..max_k,
+    // using 2-bucket martingale calibration (cal0 for j=0, cal_t for tail j>=1) and concave MoE cost.
     var best_k: usize = 0;
     var best_tps: f64 = 1.0 / base_ms;
     var prod: f64 = 1.0;
     var etok: f64 = 1.0;
     for (0..max_k) |j| {
-        prod *= @as(f64, confs[j]);
+        const c_j = if (j == 0) cal0 else cal_t;
+        const p = std.math.clamp(@as(f64, confs[j]) * c_j, 0.0, 0.995);
+        prod *= p;
         etok += prod;
         const k = j + 1;
-        const tps = etok / (base_ms + slope_ms * @as(f64, @floatFromInt(k)));
+        const kf: f64 = @floatFromInt(k);
+        const cost = @max(base_ms + slope_ms * kf - 0.5 * curve_ms * kf * (kf - 1.0), base_ms);
+        const tps = etok / cost;
         if (tps > best_tps) {
             best_tps = tps;
             best_k = k;
@@ -208,6 +213,15 @@ fn runGen(
             rnds += 1;
         }
     } else {
+        // 2-bucket online martingale calibration for TFQ5's concave MoE verify cost curve:
+        // cal0 tracks position j=0; cal_t tracks conditional tail j>=1 (captures positive code correlation & prose decay).
+        var cal0_acc: f64 = 3.0;
+        var cal0_pred: f64 = 3.0;
+        var calt_acc: f64 = 3.0;
+        var calt_pred: f64 = 3.0;
+        var skip_draft: bool = false;
+        const use_cal = c.is_tfq5;
+        const curve_ms: f64 = if (c.is_tfq5) 0.70 else 0.0;
         while (true) {
             var pkt_s: [20]u32 = @splat(0);
             var pkt_r: [20]u32 = @splat(0);
@@ -223,14 +237,16 @@ fn runGen(
             var go_r = [2]u32{ 0, 0 };
             var rg_done = false;
             var rg_mk: usize = 0;
+            const was_skipped = skip_draft;
             if (m.tp.rank == 0) {
                 rg_done = rep.items.len >= max_tok;
                 if (!ignore_eos) { for (c.eos[0..c.eos_n]) |e| rg_done = rg_done or (e == ptok); }
                 if (!rg_done) {
                     const rem = max_tok - rep.items.len;
                     rg_mk = @min(depth_cap, if (rem > 1) rem - 1 else 0);
-                    if (rg_mk > 0) go_s[0] = 1;
+                    if (rg_mk > 0 and !skip_draft) go_s[0] = 1;
                 }
+                skip_draft = false;
             }
             if (tp_ds) {
                 if (p_if) |pi| {
@@ -247,7 +263,9 @@ fn runGen(
                 if (!rg_done) {
                     const rem = max_tok - rep.items.len;
                     const mk = rg_mk;
-                    if (mk > 0) {
+                    const cal0: f64 = if (use_cal) std.math.clamp(cal0_acc / @max(cal0_pred, 1e-3), 0.45, 1.20) else 1.0;
+                    const cal_t: f64 = if (use_cal) std.math.clamp(calt_acc / @max(calt_pred, 1e-3), 0.35, 1.35) else 1.0;
+                    if (mk > 0 and !was_skipped) {
                         if (!tp_ds) {
                             const td0 = nowNs();
                             try drafter.?.draft(ptok, cache.len, &drafts, &confs);
@@ -259,14 +277,19 @@ fn runGen(
                                 var prod: f64 = 1.0;
                                 var k: usize = 0;
                                 while (k < mk) : (k += 1) {
-                                    prod *= @as(f64, confs[k]);
+                                    const c_j = if (k == 0) cal0 else cal_t;
+                                    const p = std.math.clamp(@as(f64, confs[k]) * c_j, 0.0, 0.995);
+                                    prod *= p;
                                     if (prod < floor_v) break;
                                 }
                                 break :blk k;
                             },
-                            .dspark_bayes, .dspark_tree => pickBayesDepth(confs[0..mk], mk, base_ms, slope_ms),
+                            .dspark_bayes, .dspark_tree => pickBayesDepth(confs[0..mk], mk, base_ms, slope_ms, curve_ms, cal0, cal_t),
                             .plain => 0,
                         };
+                        if (use_cal and mode == .dspark_bayes and kd == 0) {
+                            skip_draft = true;
+                        }
                         if (mode == .dspark_tree) {
                             alt = drafter.?.lastAlt();
                             if (alt.slot < 4 and alt.slot < kd and alt.len > 0) {
@@ -374,6 +397,17 @@ fn runGen(
                     rnds += 1;
                     drft += kd + b_len;
                     acc_tot += acc;
+                    if (use_cal and kd > 0) {
+                        cal0_acc = cal0_acc * 0.88 + (if (acc >= 1) @as(f64, 1.0) else 0.0);
+                        cal0_pred = cal0_pred * 0.88 + @as(f64, confs[0]);
+                        if (acc >= 1 and kd > 1) {
+                            const obs_end = @min(acc + 1, kd);
+                            var pred_t: f64 = 0;
+                            for (1..obs_end) |j| pred_t += @as(f64, confs[j]);
+                            calt_acc = calt_acc * 0.88 + @as(f64, @floatFromInt(acc - 1));
+                            calt_pred = calt_pred * 0.88 + pred_t;
+                        }
+                    }
                 }
                 ptok = ntok;
             }
@@ -556,7 +590,7 @@ fn runConc(
                     const td0 = nowNs();
                     try drafter.?.draftSlot(sid, last_tok[sid], seq_len[sid], &drafts_all[ai], &cf);
                     t_dr += since(td0);
-                    kd = if (policy == .flat8) mk else pickBayesDepth(cf[0..mk], mk, 55.0, 8.5);
+                    kd = if (policy == .flat8) mk else pickBayesDepth(cf[0..mk], mk, 55.0, if (m.config.is_tfq5) 16.8 else 8.5, if (m.config.is_tfq5) 0.70 else 0.0, 1.0, 1.0);
                 }
                 row_off[ai] = nv;
                 k_per[ai] = kd;
@@ -921,14 +955,20 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
             if (dspark_dir != null) {
-                const r_by = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_bayes, max_gen, 8, 0.5, 52.0, 7.5, true, null, false);
+                const is_tfq = m.config.is_tfq5;
+                const b_base: f64 = if (is_tfq) 52.5 else 52.0;
+                const b_slope: f64 = if (is_tfq) 16.8 else 7.5;
+                const fl_val: f64 = if (is_tfq) 0.62 else 0.50;
+                const ag_base: f64 = if (is_tfq) 52.5 else 55.0;
+                const ag_slope: f64 = if (is_tfq) 13.5 else 6.5;
+                const r_by = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_bayes, max_gen, 8, fl_val, b_base, b_slope, true, null, false);
                 if (m.tp.rank == 0) {
                     printGenResult(try std.fmt.allocPrint(a, "{s} DSPARK_BAYES", .{cs.name}), r_by, true);
                     std.debug.print("  parity({s} BAYES vs PLAIN): {s}\n", .{ cs.name, if (std.mem.eql(u32, r_pl.ids, r_by.ids)) "100% BIT-IDENTICAL" else "MISMATCH" });
                 }
-                const r_fl = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_floor, max_gen, 8, 0.5, 52.0, 7.5, true, null, false);
-                if (m.tp.rank == 0) printGenResult(try std.fmt.allocPrint(a, "{s} DSPARK_FL0.5", .{cs.name}), r_fl, true);
-                const r_ag = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_bayes, max_gen, 8, 0.5, 55.0, 6.5, true, null, false);
+                const r_fl = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_floor, max_gen, 8, fl_val, b_base, b_slope, true, null, false);
+                if (m.tp.rank == 0) printGenResult(try std.fmt.allocPrint(a, "{s} DSPARK_FL{d:.2}", .{ cs.name, fl_val }), r_fl, true);
+                const r_ag = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_bayes, max_gen, 8, fl_val, ag_base, ag_slope, true, null, false);
                 if (m.tp.rank == 0) {
                     printGenResult(try std.fmt.allocPrint(a, "{s} DSPARK_BAYES_AGG", .{cs.name}), r_ag, true);
                     std.debug.print("  parity({s} BAYES_AGG vs PLAIN): {s}\n", .{ cs.name, if (std.mem.eql(u32, r_pl.ids, r_ag.ids)) "100% BIT-IDENTICAL" else "MISMATCH" });
@@ -1069,7 +1109,8 @@ pub fn main(init: std.process.Init) !void {
             cache.len = filled;
 
             if (dspark_dir != null) {
-                const r_ds = try runGen(m, &small, &big, &cache, drafter, &.{}, chunk, p_ptr, .dspark_bayes, dec_n, 8, 0.5, 55.0, 8.5, false, last_tok, true);
+                const sw_slope: f64 = if (m.config.is_tfq5) 14.5 else 8.5;
+                const r_ds = try runGen(m, &small, &big, &cache, drafter, &.{}, chunk, p_ptr, .dspark_bayes, dec_n, 8, if (m.config.is_tfq5) 0.62 else 0.5, 55.0, sw_slope, false, last_tok, true);
                 cache.len = filled;
                 if (m.tp.rank == 0) {
                     const pl_tps = @as(f64, @floatFromInt(r_pl.decode_tok)) / @max(r_pl.decode_s, 1e-6);

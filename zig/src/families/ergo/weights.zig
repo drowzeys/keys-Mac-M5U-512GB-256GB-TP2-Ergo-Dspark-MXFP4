@@ -862,9 +862,13 @@ fn loadTfq5Lut(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []co
     const magic = std.mem.readInt(u32, bytes[0..4], .little);
     const ver = std.mem.readInt(u32, bytes[4..8], .little);
     if (magic != 0x35565750 or ver != 5) return error.Tfq5InvalidTables;
-    const buf = try device.buffer(4096, opt_shared);
+    // Pack fp16 LUT at offset 0 (4096 B) + fp32 LUT at offset 4096 (8192 B) in one buffer (zero f16->f32 casts in hot loop!)
+    const buf = try device.buffer(4096 + 8192, opt_shared);
     @memcpy(buf.contents()[0..4096], bytes[64 .. 64 + 4096]);
-    total_bytes.* += 4096;
+    const h_lut: [*]const f16 = @ptrCast(@alignCast(buf.contents()));
+    const f_lut: [*]f32 = @ptrCast(@alignCast(buf.contents() + 4096));
+    for (0..2048) |i| f_lut[i] = @floatCast(h_lut[i]);
+    total_bytes.* += 4096 + 8192;
     return buf;
 }
 

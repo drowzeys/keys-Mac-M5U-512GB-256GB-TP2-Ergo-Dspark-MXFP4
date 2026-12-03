@@ -623,38 +623,127 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                     const gemm_min: usize = if (platform.c.getenv("ERGO_TFQ5_GEMM_MIN")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 32) else 32;
                     const use_tfq_gemm = (n >= gemm_min) and (platform.c.getenv("ERGO_NO_TFQ5_GEMM") == null);
                     const use_r6 = tq.uniform_r6 and (platform.c.getenv("ERGO_TFQ5_GENERIC") == null);
-                    const y_grid = if (use_tfq_gemm) ((total_pairs + 63) / 64 + max_slots) else max_slots;
-                    const up_pipe = if (use_tfq_gemm) (if (use_r6) m.tfq5_up_gemm_r6 else m.tfq5_up_gemm) else (if (use_r6) m.tfq5_up_slot_r6 else m.tfq5_up_slot);
-                    const dn_pipe = if (use_tfq_gemm) (if (use_r6) m.tfq5_down_gemm_r6 else m.tfq5_down_gemm) else (if (use_r6) m.tfq5_down_slot_r6 else m.tfq5_down_slot);
-                    e.setPipeline(up_pipe);
-                    e.setBuffer(s.x, 0, 0);
-                    e.setBuffer(tq.weights, 0, 1);
-                    e.setBuffer(tq.scales, 0, 2);
-                    e.setBuffer(tq.su_sv, 0, 3);
-                    e.setBuffer(lut, 0, 4);
-                    e.setBuffer(tq.up_descs, 0, 5);
-                    e.setBuffer(s.slots, 0, 6);
-                    e.setBuffer(s.nslots, 0, 7);
-                    e.setBuffer(s.pairs, 0, 8);
-                    e.setBuffer(s.xp_act, 0, 9);
-                    e.setValue(up_args, 10);
-                    e.dispatchGroups(mtl.Size.of((c.moe_inter + 127) / 128, y_grid, 1), mtl.Size.of(256, 1, 1));
-                    e.barrier();
+                    const use_splitk = (!use_tfq_gemm) and use_r6 and (s.rows <= 80) and (platform.c.getenv("ERGO_TFQ5_OLD_SLOT") == null);
+                    if (use_splitk) {
+                        const TfqSplitArgs = extern struct { K: u32, N: u32, topk: u32, first: u32, ksplit: u32, total_pairs: u32, pad0: u32 = 0, pad1: u32 = 0 };
+                        const ks1: u32 = if (platform.c.getenv("ERGO_TFQ5_KSPLIT_1")) |v| @min(@as(u32, 16), @max(@as(u32, 1), std.fmt.parseInt(u32, std.mem.span(v), 10) catch 4)) else 4;
+                        const ksn: u32 = if (platform.c.getenv("ERGO_TFQ5_KSPLIT_N")) |v| @min(@as(u32, 16), @max(@as(u32, 1), std.fmt.parseInt(u32, std.mem.span(v), 10) catch 4)) else 4;
+                        const ksplit: u32 = if (n == 1) ks1 else ksn;
+                        const use_h32 = platform.c.getenv("ERGO_TFQ5_F128") == null;
+                        const sk_pipe = if (use_h32) m.tfq5_splitk_r6_h32 else m.tfq5_splitk_r6;
+                        const sa_up = TfqSplitArgs{ .K = c.hidden, .N = c.moe_inter, .topk = c.topk, .first = tp.e0, .ksplit = ksplit, .total_pairs = @intCast(total_pairs) };
+                        const sa_dn = TfqSplitArgs{ .K = c.moe_inter, .N = c.hidden, .topk = c.topk, .first = tp.e0, .ksplit = ksplit, .total_pairs = @intCast(total_pairs) };
 
-                    e.setPipeline(dn_pipe);
-                    e.setBuffer(s.xp_act, 0, 0);
-                    e.setBuffer(tq.weights, 0, 1);
-                    e.setBuffer(tq.scales, 0, 2);
-                    e.setBuffer(tq.su_sv, 0, 3);
-                    e.setBuffer(lut, 0, 4);
-                    e.setBuffer(tq.down_descs, 0, 5);
-                    e.setBuffer(s.slots, 0, 6);
-                    e.setBuffer(s.nslots, 0, 7);
-                    e.setBuffer(s.pairs, 0, 8);
-                    e.setBuffer(s.xp_out, 0, 9);
-                    e.setValue(dn_args, 10);
-                    e.dispatchGroups(mtl.Size.of((c.hidden + 127) / 128, y_grid, 1), mtl.Size.of(256, 1, 1));
-                    e.barrier();
+                        // UP: pre-FWHT once -> zero-barrier split-K r6 -> fused (reduce + inv-FWHT + sv_up + ReLU^2 + su_down + FWHT) -> DOWN X_rot!
+                        e.setPipeline(m.tfq5_fwht_x_up);
+                        e.setBuffer(s.x, 0, 0);
+                        e.setBuffer(tq.su_sv, 0, 1);
+                        e.setBuffer(tq.up_descs, 0, 2);
+                        e.setBuffer(s.slots, 0, 3);
+                        e.setBuffer(s.nslots, 0, 4);
+                        e.setBuffer(s.pairs, 0, 5);
+                        e.setBuffer(s.tids, 0, 6);
+                        e.setBuffer(s.tfq_xrot, 0, 7);
+                        e.setValue(sa_up, 8);
+                        e.dispatchGroups(mtl.Size.of(c.hidden / 128, total_pairs, 1), mtl.Size.of(32, 1, 1));
+                        e.barrier();
+
+                        e.setPipeline(sk_pipe);
+                        e.setBuffer(s.tfq_xrot, 0, 0);
+                        e.setBuffer(tq.weights, 0, 1);
+                        e.setBuffer(tq.scales, 0, 2);
+                        e.setBuffer(lut, if (use_h32) 0 else 4096, 3);
+                        e.setBuffer(tq.up_descs, 0, 4);
+                        e.setBuffer(s.slots, 0, 5);
+                        e.setBuffer(s.nslots, 0, 6);
+                        e.setBuffer(s.tfq_part, 0, 7);
+                        e.setValue(sa_up, 8);
+                        if (use_h32) {
+                            e.dispatchGroups(mtl.Size.of(c.moe_inter / 16, max_slots, ksplit), mtl.Size.of(32, 1, 1));
+                        } else {
+                            e.dispatchGroups(mtl.Size.of(c.moe_inter / 64, max_slots, ksplit), mtl.Size.of(128, 1, 1));
+                        }
+                        e.barrier();
+
+                        // Fused UP-reduce -> ReLU^2 -> DOWN-FWHT directly into tfq_xrot (saves 1 dispatch + 1 barrier + xp_act round-trip!)
+                        e.setPipeline(m.tfq5_up_to_down_xrot);
+                        e.setBuffer(s.tfq_part, 0, 0);
+                        e.setBuffer(tq.su_sv, 0, 1);
+                        e.setBuffer(tq.up_descs, 0, 2);
+                        e.setBuffer(tq.down_descs, 0, 3);
+                        e.setBuffer(s.slots, 0, 4);
+                        e.setBuffer(s.nslots, 0, 5);
+                        e.setBuffer(s.pairs, 0, 6);
+                        e.setBuffer(s.tids, 0, 7);
+                        e.setBuffer(s.tfq_xrot, 0, 8);
+                        e.setValue(sa_up, 9);
+                        e.dispatchGroups(mtl.Size.of(c.moe_inter / 128, total_pairs, 1), mtl.Size.of(32, 1, 1));
+                        e.barrier();
+
+                        // DOWN: zero-barrier split-K r6 -> reduce + inv-FWHT + sv
+                        e.setPipeline(sk_pipe);
+                        e.setBuffer(s.tfq_xrot, 0, 0);
+                        e.setBuffer(tq.weights, 0, 1);
+                        e.setBuffer(tq.scales, 0, 2);
+                        e.setBuffer(lut, if (use_h32) 0 else 4096, 3);
+                        e.setBuffer(tq.down_descs, 0, 4);
+                        e.setBuffer(s.slots, 0, 5);
+                        e.setBuffer(s.nslots, 0, 6);
+                        e.setBuffer(s.tfq_part, 0, 7);
+                        e.setValue(sa_dn, 8);
+                        if (use_h32) {
+                            e.dispatchGroups(mtl.Size.of(c.hidden / 16, max_slots, ksplit), mtl.Size.of(32, 1, 1));
+                        } else {
+                            e.dispatchGroups(mtl.Size.of(c.hidden / 64, max_slots, ksplit), mtl.Size.of(128, 1, 1));
+                        }
+                        e.barrier();
+
+                        e.setPipeline(m.tfq5_reduce_y_down);
+                        e.setBuffer(s.tfq_part, 0, 0);
+                        e.setBuffer(tq.su_sv, 0, 1);
+                        e.setBuffer(tq.down_descs, 0, 2);
+                        e.setBuffer(s.slots, 0, 3);
+                        e.setBuffer(s.nslots, 0, 4);
+                        e.setBuffer(s.pairs, 0, 5);
+                        e.setBuffer(s.tids, 0, 6);
+                        e.setBuffer(s.xp_out, 0, 7);
+                        e.setValue(sa_dn, 8);
+                        e.dispatchGroups(mtl.Size.of(c.hidden / 128, total_pairs, 1), mtl.Size.of(32, 1, 1));
+                        e.barrier();
+                    } else {
+                        const y_grid = if (use_tfq_gemm) ((total_pairs + 63) / 64 + max_slots) else max_slots;
+                        const up_pipe = if (use_tfq_gemm) (if (use_r6) m.tfq5_up_gemm_r6 else m.tfq5_up_gemm) else (if (use_r6) m.tfq5_up_slot_r6 else m.tfq5_up_slot);
+                        const dn_pipe = if (use_tfq_gemm) (if (use_r6) m.tfq5_down_gemm_r6 else m.tfq5_down_gemm) else (if (use_r6) m.tfq5_down_slot_r6 else m.tfq5_down_slot);
+                        e.setPipeline(up_pipe);
+                        e.setBuffer(s.x, 0, 0);
+                        e.setBuffer(tq.weights, 0, 1);
+                        e.setBuffer(tq.scales, 0, 2);
+                        e.setBuffer(tq.su_sv, 0, 3);
+                        e.setBuffer(lut, 0, 4);
+                        e.setBuffer(tq.up_descs, 0, 5);
+                        e.setBuffer(s.slots, 0, 6);
+                        e.setBuffer(s.nslots, 0, 7);
+                        e.setBuffer(s.pairs, 0, 8);
+                        e.setBuffer(s.xp_act, 0, 9);
+                        e.setValue(up_args, 10);
+                        e.dispatchGroups(mtl.Size.of((c.moe_inter + 127) / 128, y_grid, 1), mtl.Size.of(256, 1, 1));
+                        e.barrier();
+
+                        e.setPipeline(dn_pipe);
+                        e.setBuffer(s.xp_act, 0, 0);
+                        e.setBuffer(tq.weights, 0, 1);
+                        e.setBuffer(tq.scales, 0, 2);
+                        e.setBuffer(tq.su_sv, 0, 3);
+                        e.setBuffer(lut, 0, 4);
+                        e.setBuffer(tq.down_descs, 0, 5);
+                        e.setBuffer(s.slots, 0, 6);
+                        e.setBuffer(s.nslots, 0, 7);
+                        e.setBuffer(s.pairs, 0, 8);
+                        e.setBuffer(s.xp_out, 0, 9);
+                        e.setValue(dn_args, 10);
+                        e.dispatchGroups(mtl.Size.of((c.hidden + 127) / 128, y_grid, 1), mtl.Size.of(256, 1, 1));
+                        e.barrier();
+                    }
                 } else {
                 const use_xp_mma = n > 192 and platform.c.getenv("ERGO_NO_MXFP4_MMA") == null;
                 const use_xp32 = (!use_xp_mma) and m.new_mm and n >= 48 and platform.c.getenv("ERGO_NO_XP32") == null;

@@ -38,7 +38,9 @@ pub const Scratch = struct {
     argmax_val: mtl.Buffer,  // f32 [lrows]
     taps: mtl.Buffer,
     row_slot: mtl.Buffer,    // u32 [rows] for ragged batching
-    row_pos: mtl.Buffer,     // u32 [rows] for ragged batching        // bf16 [5, rows, hidden] for DSpark target taps
+    row_pos: mtl.Buffer,     // u32 [rows] for ragged batching
+    tfq_xrot: mtl.Buffer,    // f32 [max_pairs, hidden] pre-FWHT inputs for TFQ5 decode/verify (small scratch only)
+    tfq_part: mtl.Buffer,    // f32 [8, max_pairs, hidden] split-K partials for TFQ5 decode/verify (small scratch only)
 
     pub fn init(device: mtl.Device, c: *const cfg.Config, tp: cfg.Tp, rows: usize) !Scratch {
         const opt = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
@@ -50,6 +52,7 @@ pub const Scratch = struct {
         const act_w: usize = @max(@as(usize, tp.localDense()), @as(usize, c.shared_inter));
         const max_pairs: usize = rows * c.topk;
         const lrows: usize = if (rows <= 80) rows else 1;
+        const tfq_small = c.is_tfq5 and rows <= 80;
         return .{
             .rows = rows,
             .ids = try device.buffer(@max(rows * 4, 64), opt),
@@ -82,6 +85,8 @@ pub const Scratch = struct {
             .taps = try device.buffer(5 * rows * h * 2, opt),
             .row_slot = try device.buffer(@max(rows * 4, 64), opt),
             .row_pos = try device.buffer(@max(rows * 4, 64), opt),
+            .tfq_xrot = try device.buffer(if (tfq_small) (max_pairs * h * 4) else 64, opt),
+            .tfq_part = try device.buffer(if (tfq_small) (16 * max_pairs * h * 4) else 64, opt),
         };
     }
 
@@ -90,6 +95,7 @@ pub const Scratch = struct {
             s.ids, s.resid, s.x, s.qkv, s.q, s.attn_o, s.branch, s.dense_act, s.shared_out,
             s.router_out, s.tids, s.tw, s.slots, s.nslots, s.pairs, s.where, s.xp_act, s.xp_out,
             s.cos_tab, s.sin_tab, s.po, s.pm, s.pl, s.logits, s.argmax, s.argmax_val, s.taps, s.row_slot, s.row_pos,
+            s.tfq_xrot, s.tfq_part,
         }) |b| b.deinit();
     }
 
@@ -98,6 +104,7 @@ pub const Scratch = struct {
             s.ids, s.resid, s.x, s.qkv, s.q, s.attn_o, s.branch, s.dense_act, s.shared_out,
             s.router_out, s.tids, s.tw, s.slots, s.nslots, s.pairs, s.where, s.xp_act, s.xp_out,
             s.cos_tab, s.sin_tab, s.po, s.pm, s.pl, s.logits, s.argmax, s.argmax_val, s.taps, s.row_slot, s.row_pos,
+            s.tfq_xrot, s.tfq_part,
         }) |b| try list.append(gpa, b);
     }
 };

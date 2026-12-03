@@ -135,10 +135,13 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
             return null;
         };
         h.be.drafter = h.drafter;
-        h.be.floor = 0.5;
+        const def_floor: f64 = if (model.config.is_tfq5) 0.62 else 0.5;
+        h.be.floor = def_floor;
+        h.be.auto_bayes = model.config.is_tfq5;
         if (std.c.getenv("ERGO_DSPARK_FLOOR")) |fv| {
             const text = std.mem.span(fv);
-            h.be.floor = if (std.mem.eql(u8, text, "off")) null else std.fmt.parseFloat(f64, text) catch 0.5;
+            h.be.auto_bayes = false;
+            h.be.floor = if (std.mem.eql(u8, text, "off")) null else std.fmt.parseFloat(f64, text) catch def_floor;
         }
     };
     if (sp) |path| {
@@ -183,7 +186,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
         var theirs = [1]u64{0};
         try h.link.swap(std.mem.sliceAsBytes(&mine), std.mem.sliceAsBytes(&theirs));
     }
-    std.log.info("ergo: Amazon Ergo (MXFP4) rank {d}/{d}, {d} layers, {d:.1} GiB of weights, context up to {d} tokens", .{ rank, @as(u32, if (two) 2 else 1), model.weights.layers.len, @as(f64, @floatFromInt(model.weights.resident_bytes)) / (1 << 30), window });
+    std.log.info("ergo: Amazon Ergo ({s}) rank {d}/{d}, {d} layers, {d:.1} GiB of weights, context up to {d} tokens", .{ if (model.config.is_tfq5) "TFQ5-3bpw" else "MXFP4", rank, @as(u32, if (two) 2 else 1), model.weights.layers.len, @as(f64, @floatFromInt(model.weights.resident_bytes)) / (1 << 30), window });
     h.config = try lanes.Config.init(gpa, h.be.facts(), if (h.drafter != null) ergo.state.window_rows else 1, if (h.drafter != null) 8 else 0);
     errdefer h.config.deinit(gpa);
     h.clock = .{ .io = io };

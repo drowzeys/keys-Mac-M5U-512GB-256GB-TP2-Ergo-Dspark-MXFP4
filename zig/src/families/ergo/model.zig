@@ -183,6 +183,13 @@ pub const Model = struct {
     tfq5_down_slot_r6: mtl.Pipeline,
     tfq5_up_gemm_r6: mtl.Pipeline,
     tfq5_down_gemm_r6: mtl.Pipeline,
+    tfq5_fwht_x_up: mtl.Pipeline,
+    tfq5_fwht_x_down: mtl.Pipeline,
+    tfq5_splitk_r6: mtl.Pipeline,
+    tfq5_splitk_r6_h32: mtl.Pipeline,
+    tfq5_up_to_down_xrot: mtl.Pipeline,
+    tfq5_reduce_y_up: mtl.Pipeline,
+    tfq5_reduce_y_down: mtl.Pipeline,
     warmed: bool = false,
     gemm: mtl.Pipeline,
     relu2: mtl.Pipeline,
@@ -247,6 +254,13 @@ pub const Model = struct {
         const tfq5_down_slot_r6 = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_down_slot_r6", false);
         const tfq5_up_gemm_r6 = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_up_gemm_r6", false);
         const tfq5_down_gemm_r6 = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_down_gemm_r6", false);
+        const tfq5_fwht_x_up = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_fwht_x_up", false);
+        const tfq5_fwht_x_down = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_fwht_x_down", false);
+        const tfq5_splitk_r6 = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_splitk_r6", false);
+        const tfq5_splitk_r6_h32 = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_splitk_r6_h32", false);
+        const tfq5_up_to_down_xrot = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_up_to_down_xrot", false);
+        const tfq5_reduce_y_up = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_reduce_y_up", false);
+        const tfq5_reduce_y_down = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_reduce_y_down", false);
         const gm_src = try frags.source(device, gpa, ks.ergo_gemm);
         defer gpa.free(gm_src);
         const gm_lib = try mtl.Library.fromSource(device, gm_src, mtl.CompileOptions.mlx());
@@ -301,6 +315,13 @@ pub const Model = struct {
             .tfq5_down_slot_r6 = tfq5_down_slot_r6,
             .tfq5_up_gemm_r6 = tfq5_up_gemm_r6,
             .tfq5_down_gemm_r6 = tfq5_down_gemm_r6,
+            .tfq5_fwht_x_up = tfq5_fwht_x_up,
+            .tfq5_fwht_x_down = tfq5_fwht_x_down,
+            .tfq5_splitk_r6 = tfq5_splitk_r6,
+            .tfq5_splitk_r6_h32 = tfq5_splitk_r6_h32,
+            .tfq5_up_to_down_xrot = tfq5_up_to_down_xrot,
+            .tfq5_reduce_y_up = tfq5_reduce_y_up,
+            .tfq5_reduce_y_down = tfq5_reduce_y_down,
             .gemm = gemm,
             .relu2 = relu2,
             .q8_nax_bf16 = q8_nax_bf16,
