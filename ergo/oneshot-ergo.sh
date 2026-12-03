@@ -13,7 +13,9 @@
 #   --model DIR      an existing download of huggingface.co/Amazon-FMR/Ergo (default: fetch into --models-dir, 583 GB)
 #   --dspark DIR     an existing download of huggingface.co/Amazon-FMR/Ergo-dspark (default: fetch, ~6 GB)
 #   --models-dir DIR where to download (default ~/models)
-#   --run WHAT       champion (default: the benchmark pack — stock routing: 48 tok/s Rust, 35.0 reasoning, 32.8 prose,
+#   --run WHAT       serve (start the OpenAI API server on http://127.0.0.1:8040/v1: stock routing, sampling, DSpark;
+#                    it runs until Ctrl-C or ergo/serve_pair.sh --stop),
+#                    champion (default: the benchmark pack — stock routing: 48 tok/s Rust, 35.0 reasoning, 32.8 prose,
 #                    30.0 plain, 0.48 s TTFT), pack (same as champion),
 #                    prune-sweep (experimental: stock top-8 against three pruned settings in one load),
 #                    sweep (8K -> 250K prefill & decode sweep, 1,044 tok/s prefill),
@@ -38,9 +40,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(dirname "$HERE")"
 MIN_MACOS="27.2.1"; MIN_RAM0_GB=500; MIN_RAM1_GB=250; WIRED0_MB=500000; WIRED1_MB=249000
 GUARD0_GB=45; GUARD1_GB=42; SHARD_PORT=7496
 
-# Prebuilt macOS ARM64 Champion v2.0 bundle (tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib, SHA-256 pinned)
-BUNDLE_URL="https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/download/v2.0-champion/ergo-champion-macos-arm64-v2.0.tar.gz"
-BUNDLE_SHA256="931ff5df1bacc1128c4a2fc2bba23715b109503ecac3ddb2a273d0adb1672651"
+# Prebuilt macOS ARM64 bundle v2.1 (tensorfold-native = the OpenAI server, tf-ergo-tp = the benchmark driver,
+# ergo_shard_srv, libmcdma-fabric.dylib; SHA-256 pinned)
+BUNDLE_URL="https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/download/v2.1-server/ergo-server-macos-arm64-v2.1.tar.gz"
+BUNDLE_SHA256="65439071709301fc18beaaa7f61953a493a22c6690b9c303ea5b6b8e7eb52e92"
 LIB_DIR=".local/opt/ergo-pair"   # under each Mac's home folder
 
 PEER=""; MODEL=""; DSPARK=""; MODELS="$HOME/models"; WHAT=champion; MODE=stock; EXPERTS=""; DSPARK_Q=4; BUILD=0; DRY=0
@@ -62,7 +65,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ -n "$PEER" ] || { echo "--peer USER@SECOND_MAC is required (the 256 GB Mac, reachable over ssh without a password)"; exit 2; }
-case "$WHAT" in champion|pack|prune-sweep|sweep|conc|smoke|none) ;; *) echo "--run must be champion, pack, prune-sweep, sweep, conc, smoke or none"; exit 2 ;; esac
+case "$WHAT" in serve|champion|pack|prune-sweep|sweep|conc|smoke|none) ;; *) echo "--run must be serve, champion, pack, prune-sweep, sweep, conc, smoke or none"; exit 2 ;; esac
 case "$MODE" in stock|pruned) ;; *) echo "--mode must be stock or pruned"; exit 2 ;; esac
 [ -n "$EXPERTS" ] || { [ "$WHAT" = sweep ] && EXPERTS=183 || EXPERTS=174; }
 
@@ -157,19 +160,21 @@ links
 PEER_TB="$(head -1 "$LINKF" | awk '{print $4}')"
 case "$PEER" in *@*) PEER_TB="${PEER%@*}@$PEER_TB" ;; esac
 
-say "3. Prebuilt Champion v2.0 runtime (tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib)"
+say "3. Prebuilt v2.1 runtime (tensorfold-native + tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib)"
 LIB="$HOME/$LIB_DIR/libmcdma-fabric.dylib"
 BIN="$ROOT/zig-out/bin/tf-ergo-tp"
+NATIVE="$ROOT/zig-out/native/bin/tensorfold-native"
 SRV="$ROOT/run/ergo_shard_srv"
 if [ "$BUILD" -eq 0 ]; then
-  if [ ! -x "$BIN" ] || [ ! -x "$SRV" ] || [ ! -f "$LIB" ]; then
+  if [ ! -x "$BIN" ] || [ ! -x "$NATIVE" ] || [ ! -x "$SRV" ] || [ ! -f "$LIB" ]; then
     if [ "$DRY" -eq 0 ]; then
       T="$(mktemp -d -t ergobundle)"
       run "curl -fL --retry 3 -o '$T/bundle.tar.gz' '$BUNDLE_URL'"
       GOT_SHA="$(shasum -a 256 "$T/bundle.tar.gz" | awk '{print $1}')"
       [ "$GOT_SHA" = "$BUNDLE_SHA256" ] || fail "prebuilt bundle SHA-256 mismatch (got $GOT_SHA)"
-      run "mkdir -p '$HOME/$LIB_DIR' '$ROOT/zig-out/bin' '$ROOT/run' && tar -xzf '$T/bundle.tar.gz' -C '$T'"
+      run "mkdir -p '$HOME/$LIB_DIR' '$ROOT/zig-out/bin' '$ROOT/zig-out/native/bin' '$ROOT/run' && tar -xzf '$T/bundle.tar.gz' -C '$T'"
       run "cp '$T/bin/tf-ergo-tp' '$BIN.new' && chmod +x '$BIN.new' && mv -f '$BIN.new' '$BIN'"
+      run "cp '$T/bin/tensorfold-native' '$NATIVE.new' && chmod +x '$NATIVE.new' && mv -f '$NATIVE.new' '$NATIVE'"
       run "cp '$T/bin/ergo_shard_srv' '$SRV.new' && chmod +x '$SRV.new' && mv -f '$SRV.new' '$SRV'"
       run "cp '$T/bin/libmcdma-fabric.dylib' '$LIB.new' && mv -f '$LIB.new' '$LIB'"
       rm -rf "$T"
@@ -181,7 +186,7 @@ if [ "$BUILD" -eq 0 ]; then
   fi
 else
   [ -d /Applications/Xcode.app ] && export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
-  run "cd '$ROOT' && zig build tf-ergo-tp -Doptimize=ReleaseFast"
+  run "cd '$ROOT' && zig build tf-ergo-tp -Doptimize=ReleaseFast && zig build native -Doptimize=ReleaseFast"
   if [ ! -f "$LIB" ] && [ "$DRY" -eq 0 ]; then
     T="$(mktemp -d -t ergobundle)"
     run "curl -fL --retry 3 -o '$T/bundle.tar.gz' '$BUNDLE_URL'"
@@ -253,8 +258,13 @@ say "6. Running: $WHAT (mode=$MODE, experts=$EXPERTS/$((256 - EXPERTS)), chunk=4
 [ "$DRY" -eq 1 ] && { info "(dry run: nothing started)"; exit 0; }
 cd "$ROOT" || exit 1
 case "$WHAT" in
+  serve)
+    [ "$MODE" = stock ] || fail "the server uses stock routing only"
+    exec bash ergo/serve_pair.sh --context 100000
+    ;;
   none)
-    info "ready! Run the benchmark pack anytime with:"
+    info "ready! Start the OpenAI API server with:  ergo/serve_pair.sh --context 100000"
+    info "or run the benchmark pack anytime with:"
     info "  ergo/run_pair.sh champ ERGO_BENCH_PACK=1 ERGO_MAX=256 ERGO_DSPARK=$DSPARK $CHAMP_FLAGS"
     ;;
   smoke)

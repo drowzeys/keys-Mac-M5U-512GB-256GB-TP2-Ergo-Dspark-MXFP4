@@ -2,9 +2,9 @@
 
 **512 GB + 256 GB M5 Ultra (1.2 TB/s unified memory), uneven TP=2 across four Thunderbolt 5 RDMA links, TensorFold native Metal engine — with prebuilt zero-build macOS ARM64 binaries.**
 
-[Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) is a 1.1-trillion-parameter Mixture-of-Experts model (64 layers, 256 experts/layer, 8 routed + 1 shared per token, ~55B active parameters, 583 GB MXFP4 on disk). This repository runs it natively across a **512 GB + 256 GB M5 Ultra Mac Studio pair** with TP-sharded [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark) speculative decoding, **no main weights stored on the 256 GB Mac's SSD** (streamed over 4× Thunderbolt 5 at ~60 s startup), and a **613 KB prebuilt ARM64 release bundle** so you can one-shot it without installing Zig or Xcode.
+[Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) is a 1.1-trillion-parameter Mixture-of-Experts model (64 layers, 256 experts/layer, 8 routed + 1 shared per token, ~55B active parameters, 583 GB MXFP4 on disk). This repository runs it natively across a **512 GB + 256 GB M5 Ultra Mac Studio pair** with TP-sharded [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark) speculative decoding, **no main weights stored on the 256 GB Mac's SSD** (streamed over 4× Thunderbolt 5 at ~60 s startup), and a **prebuilt ARM64 release bundle** so you can one-shot it without installing Zig or Xcode.
 
-**To serve it, use the [OpenAI API server](#openai-api-server-stock-routing-sampling-dspark)**: stock routing, the model's own sampling settings and the DSpark drafter. A complete game Ergo wrote through it, with the prompt and the other runs for comparison, is in [`ergo/examples/alpine-line`](ergo/examples/alpine-line).
+**To serve it, use the [OpenAI API server](#openai-api-server-stock-routing-sampling-dspark)** (`ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run serve`, prebuilt): stock routing, the model's own sampling settings and the DSpark drafter, 27–33 tok/s. A complete game Ergo wrote through it, with the prompt and the other runs for comparison, is in [`ergo/examples/alpine-line`](ergo/examples/alpine-line).
 
 ---
 
@@ -70,7 +70,7 @@ been measured yet.
 
 ## One-Shot Install & Run (Zero Build Needed — Prebuilt ARM64 Release)
 
-The prebuilt macOS ARM64 bundle (**[`v2.0-champion`](https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/tag/v2.0-champion)**, `613 KB`, SHA-256 pinned) ships `tf-ergo-tp`, `ergo_shard_srv`, and `libmcdma-fabric.dylib` ready to run — **no Zig, no Xcode, no compilation required**.
+The prebuilt macOS ARM64 bundle (**[`v2.1-server`](https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/tag/v2.1-server)**, `9 MB`, SHA-256 pinned) ships `tensorfold-native` (the OpenAI API server), `tf-ergo-tp` (the benchmark driver), `ergo_shard_srv`, and `libmcdma-fabric.dylib` ready to run — **no Zig, no Xcode, no compilation required**.
 
 On the **512 GB Mac Studio**:
 
@@ -81,6 +81,9 @@ cd keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4
 # 1. One-shot setup + benchmark pack with stock top-8 routing (downloads prebuilt binaries, discovers TB5 RDMA links,
 #    mirrors the 6 GB drafter over TB5, writes ergo/pair.conf, runs full 64L Champion benchmark):
 ergo/oneshot-ergo.sh --peer USER@SECOND_MAC
+
+# 1b. Or set up and start the OpenAI API server instead of the benchmark pack:
+ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run serve
 
 # 2. Other one-shot benchmarks:
 ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run sweep         # 8K -> 250K context sweep (1,044 tok/s prefill)
@@ -112,7 +115,8 @@ This is the recipe to serve with. `ergo/serve_pair.sh` runs the pair behind Tens
 prefix on a follow-up turn, and the Ergo-dspark drafter.
 
 ```bash
-zig build native -Doptimize=ReleaseFast          # Zig 0.17.0; the prebuilt bundle does not include the server yet
+ergo/oneshot-ergo.sh --peer USER@SECOND_MAC --run serve   # prebuilt binaries, setup, then the server
+# or, once set up:
 ergo/serve_pair.sh --context 100000              # http://127.0.0.1:8040/v1 on the 512 GB Mac
 ergo/serve_pair.sh --context 100000 --no-dspark  # the same without the drafter
 ergo/serve_pair.sh --stop
@@ -122,32 +126,44 @@ ergo/serve_pair.sh --stop
 - **Sampling** defaults to the model's own settings (temperature 1.0, top-p 0.99). A sampled request that names no
   `top_k` draws among the 1,024 likeliest tokens; a draw over the whole 262,144-token vocabulary costs about 13 ms a
   token here (`ERGO_TOP_K=0` restores it).
-- **DSpark** runs on the 512 GB Mac. It proposes up to eight tokens after the pending one, the target verifies them
+- **Output head** runs as two 8-bit halves, one on each Mac. The 256 GB Mac sends its half's scores over the link
+  after every forward, so sampling, top-k, top-p and structured output see the whole vocabulary.
+  `ERGO_NO_TP_HEAD=1` keeps the head as stored on the 512 GB Mac instead (slower, see the table).
+- **DSpark** runs across both Macs. It proposes up to eight tokens after the pending one, the target verifies them
   in one window, and every token of the reply is the target's own draw. `ERGO_DSPARK_FLOOR` (default 0.5) is the
   drafter confidence below which a draft is not sent to be verified.
 - **Use sampling.** With greedy decoding and reasoning on, one long request repeated a paragraph until an
   80,000-token limit.
 
-Measured on the full 64 layers (2026-12-03, 174/82 expert split, 100,000-token context; loads in about 64 s; 392 GiB
-and 192 GiB kept wired). 600 generated tokens per request, tok/s after the first token:
+Measured on the full 64 layers (2026-12-03, 174/82 expert split, 100,000-token context; loads in about 64 s). 600
+generated tokens per request, tok/s after the first token, two passes each:
 
-| Request | No drafter | With DSpark |
-|---|---:|---:|
-| Rust function, sampled (T 1.0, top-p 0.99) | 24.2 | **26.8** |
-| Rust function, greedy | 24.7 | **28.6** |
-| 300-word essay, sampled | 24.1 | 24.1 |
-| 300-word essay, greedy | 24.4 | 25.4 |
+| Request | Stored head, no drafter | Stored head, DSpark on one Mac | Split head, no drafter | **Split head, DSpark on both (default)** |
+|---|---:|---:|---:|---:|
+| Rust function, sampled (T 1.0, top-p 0.99) | 24.2 | 26.8 | 28.3 | **29.3** |
+| Rust function, greedy | 24.7 | 28.6 | 28.8 | **32.5** |
+| 300-word essay, sampled | 24.1 | 24.1 | 27.8 | **27.5** |
+| 300-word essay, greedy | 24.4 | 25.4 | 28.5 | **33.2** |
 
-One long request with reasoning on, sampled, with DSpark: 54,053 tokens in 2,284 s (**23.7 tok/s**), 55% of 36,555
-drafts accepted over 33,949 rounds, ending on the model's own stop. The same request before the top-k default and
-without the drafter: 71,142 tokens at 17.5 tok/s. Both replies and the games they contain are in
-[`ergo/examples/alpine-line`](ergo/examples/alpine-line).
+On sampled prose the drafter adds nothing: at temperature 1.0 too few of its drafts match the model's draw.
+
+One long request with reasoning on, sampled, default recipe: 72,214 tokens in 2,681 s (**26.9 tok/s**), 59% of 49,483
+drafts accepted over 43,076 rounds, ending on the model's own stop. The game in that reply runs as generated (a
+scripted run passed 20/20 gates, no console errors). The same request with the stored head and the drafter on one
+Mac: 54,053 tokens at 23.7 tok/s. The replies' games are in [`ergo/examples/alpine-line`](ergo/examples/alpine-line).
+
+**How close the 8-bit split head is to the stored head** (`ERGO_HEAD_CHECK=1`, both computed from the same hidden
+rows, 3,135 positions over the four requests above): the same top token at 99.3% of positions, mean KL divergence
+4.0e-4 nats (largest 8.1e-3), and where the top token differed the stored head gave the 8-bit pick almost the same
+probability (3.2e-4 of probability given up per position on average). The attention and shared-expert 8-bit
+conversions have not been checked this way.
+
+Memory: about 391 GiB and 192 GiB stay wired. At 174/82 the 256 GB Mac had 44 GiB reclaimable against the memory
+guard's 42 GiB floor through the long run; at 176/80 it had 48 GiB.
 
 What the server does not do yet: it serves one request at a time and gives no logprobs. In a non-streamed reply the
 reasoning is not separated from the answer (a streamed reply separates them until the end). A drafted window's rows
-take other kernels than a one-row step, so a drafted greedy reply can differ from an undrafted one. The server keeps
-the whole output head as stored on the 512 GB Mac, since sampling reads every logit; the test driver's faster figures
-above use two 8-bit halves of the head and greedy decoding.
+take other kernels than a one-row step, so a drafted greedy reply can differ from an undrafted one.
 
 ---
 

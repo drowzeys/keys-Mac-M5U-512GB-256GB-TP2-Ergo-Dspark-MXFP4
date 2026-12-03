@@ -755,6 +755,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
         const hq = try loadHeadQ8Slice(gpa, device, &sh1, head_v0, head_v1, c.hidden, &total_bytes);
         head_q8_w = hq.w;
         head_q8_s = hq.s;
+        // ERGO_HEAD_CHECK: the stored head too, to compare the halves' logits against
+        if (tp.has_head and platform.c.getenv("ERGO_HEAD_CHECK") != null) head = try sh1.loadFull(device, "output.weight", &total_bytes);
     } else if (tp.has_head and want_head) {
         head = try sh1.loadFull(device, "output.weight", &total_bytes);
     }

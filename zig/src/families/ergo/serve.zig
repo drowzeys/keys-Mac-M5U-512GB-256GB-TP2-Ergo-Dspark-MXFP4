@@ -2,11 +2,16 @@
 //! steps and verify windows of up to `window_rows` rows. On a pair, rank 0 serves and tells rank 1 each forward
 //! (`Cmd`) before running its own; rank 1 runs `follow`.
 //!
-//! With an Ergo-dspark drafter (rank 0 only) every forward also keeps the drafter's tapped rows: the prompt's rows
-//! go to the drafter as they are filled, a verify's kept rows before the next draft. The drafter proposes a block of
-//! up to eight tokens after the pending one; the target verifies them in one window and every token of the reply is
-//! the target's own draw. A window's rows take other kernels than a one-row step, so a drafted greedy reply can differ
-//! from an undrafted one.
+//! On a pair the output head is two 8-bit halves, one on each rank (unless ERGO_NO_TP_HEAD): after a forward with
+//! logits rank 1 sends its half's rows as bf16 words and rank 0 draws from both halves. ERGO_HEAD_CHECK=1 also keeps
+//! the head as stored on rank 0 and reports how far the 8-bit halves' logits are from it.
+//!
+//! With an Ergo-dspark drafter every forward also keeps the drafter's tapped rows: the prompt's rows go to the
+//! drafter as they are filled, a verify's kept rows before the next draft. The drafter proposes a block of up to
+//! eight tokens after the pending one; the target verifies them in one window and every token of the reply is the
+//! target's own draw. With the split head the drafter is split over both ranks too (rank 0 names each pass to rank
+//! 1); otherwise it runs on rank 0 alone. A window's rows take other kernels than a one-row step, so a drafted greedy
+//! reply can differ from an undrafted one.
 const std = @import("std");
 const lanes = @import("lanes");
 const st = @import("state.zig");
@@ -15,6 +20,7 @@ const Model = @import("model.zig").Model;
 const Drafter = @import("dspark.zig").Drafter;
 const tp_mod = @import("../glm_ax/tp.zig");
 const be = lanes.backend;
+const mtl = @import("metal");
 
 /// What rank 0 tells rank 1 before a forward: the cache length it starts from, its rows' tokens, its outputs.
 pub const Cmd = extern struct {
@@ -28,6 +34,11 @@ pub const Cmd = extern struct {
 pub const reuse_rows: usize = 8192;
 pub const op_forward: u32 = 1;
 pub const op_stop: u32 = 2;
+/// The drafter on both ranks: absorb `n` tapped rows from row `ids[0]` of a scratch (flags 1: the prompt one) at
+/// cache row `start`; draft after token `ids[0]` at cache length `start`; keep only the first `start` rows.
+pub const op_absorb: u32 = 3;
+pub const op_draft: u32 = 4;
+pub const op_drafter_len: u32 = 5;
 const flag_head: u32 = 1;
 const flag_all: u32 = 2;
 
@@ -39,8 +50,38 @@ fn bf16(x: f32) u16 {
 }
 
 fn words(dst: []u16, src: []const f32) void {
-    for (dst, src) |*d, v| d.* = bf16(v);
+    const V = 16;
+    var i: usize = 0;
+    while (i + V <= src.len) : (i += V) {
+        const x: @Vector(V, f32) = src[i..][0..V].*;
+        const u: @Vector(V, u32) = @bitCast(x);
+        const hi = u >> @splat(16);
+        const r = (u +% @as(@Vector(V, u32), @splat(0x7fff)) +% (hi & @as(@Vector(V, u32), @splat(1)))) >> @splat(16);
+        const out = @select(u32, x != x, hi | @as(@Vector(V, u32), @splat(0x40)), r);
+        dst[i..][0..V].* = @as(@Vector(V, u16), @truncate(out));
+    }
+    while (i < src.len) : (i += 1) dst[i] = bf16(src[i]);
 }
+
+fn wide(w: u16) f32 {
+    return @bitCast(@as(u32, w) << 16);
+}
+
+/// How many rows of logits a forward of `n` rows leaves in `sc`.
+fn logitRows(sc: *const st.Scratch, n: usize, all: bool) usize {
+    return if (all and n <= sc.logits_rows) n else 1;
+}
+
+/// How far the split 8-bit head's logits are from the stored head's, over the rows compared so far.
+pub const HeadCheck = struct {
+    ref: mtl.Buffer, // f32 [window_rows, vocab]: the stored head's logits
+    rows: u64 = 0,
+    same_top: u64 = 0,
+    kl_sum: f64 = 0,
+    kl_max: f64 = 0,
+    top_gap_sum: f64 = 0, // the stored head's probability of its own pick minus its probability of the 8-bit pick
+    diff_max: f64 = 0, // the largest difference at the stored head's top logit
+};
 
 pub const Backend = struct {
     gpa: std.mem.Allocator,
@@ -57,6 +98,11 @@ pub const Backend = struct {
     cmd: *Cmd,
     back: *Cmd,
     reused: u64 = 0,
+    /// With the split head: rank 1's half of the last forward's logits rows (bf16 words), and what rank 0 sends for
+    /// them (nothing rank 1 reads).
+    peer: []u16 = &.{},
+    filler: []u16 = &.{},
+    check: ?HeadCheck = null,
     /// The drafter (rank 0), the drafts it holds for the stream with each one's running chance, the cache rows it
     /// has absorbed, and which cache rows the small scratch's tapped rows are.
     drafter: ?*Drafter = null,
@@ -89,12 +135,24 @@ pub const Backend = struct {
         const cmd = try gpa.create(Cmd);
         errdefer gpa.destroy(cmd);
         const back = try gpa.create(Cmd);
+        errdefer gpa.destroy(back);
         self.* = .{ .gpa = gpa, .model = model, .small = small, .big = big, .cache = cache, .last = last, .win = win, .cmd = cmd, .back = back };
+        if (model.weights.head_q8_w != null) {
+            const half = (@as(usize, c.vocab) - c.vocab / 2) * st.window_rows;
+            self.peer = try gpa.alloc(u16, half);
+            errdefer gpa.free(self.peer);
+            self.filler = try gpa.alloc(u16, half);
+            @memset(self.filler, 0);
+            if (model.weights.head != null) self.check = .{ .ref = try model.device.buffer(@as(usize, c.vocab) * st.window_rows * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked) };
+        }
         return self;
     }
 
     pub fn deinit(self: *Backend) void {
         self.rows.deinit(self.gpa);
+        if (self.check) |k| k.ref.deinit();
+        self.gpa.free(self.peer);
+        self.gpa.free(self.filler);
         self.gpa.free(self.last);
         self.gpa.free(self.win);
         self.gpa.destroy(self.cmd);
@@ -142,7 +200,94 @@ pub const Backend = struct {
         const sc = if (ids.len > st.window_rows) &self.big else &self.small;
         try fwd.run(self.model, sc, &self.cache, ids, .{ .head = head, .all_logits = all, .capture_taps = self.drafter != null, .tap_shift = 1 });
         self.cache.len = start + ids.len;
+        if (head and self.peer.len != 0) if (self.model.pair) |p| {
+            const lv = @as(usize, self.model.config.vocab) - self.model.weights.head_v1;
+            const count = logitRows(sc, ids.len, all) * lv;
+            try p.swap(std.mem.sliceAsBytes(self.filler[0..count]), std.mem.sliceAsBytes(self.peer[0..count]));
+            if (self.check != null) try self.compare(sc, ids.len, all);
+        };
         return sc;
+    }
+
+    /// Row `r` of the last forward's logits as bf16 words.
+    fn row(self: *const Backend, sc: *const st.Scratch, r: usize, dst: []u16) void {
+        const vocab: usize = self.model.config.vocab;
+        if (self.peer.len == 0) return words(dst, sc.logits.slice(f32, (r + 1) * vocab)[r * vocab ..]);
+        const lv: usize = self.model.weights.head_v1;
+        words(dst[0..lv], sc.logits.slice(f32, (r + 1) * lv)[r * lv ..]);
+        @memcpy(dst[lv..], self.peer[r * (vocab - lv) ..][0 .. vocab - lv]);
+    }
+
+    /// ERGO_HEAD_CHECK: the stored head over the same rows, against the two 8-bit halves.
+    fn compare(self: *Backend, sc: *st.Scratch, n: usize, all: bool) !void {
+        const k = &self.check.?;
+        const m = self.model;
+        const vocab: usize = m.config.vocab;
+        const h: usize = m.config.hidden;
+        const lrows = logitRows(sc, n, all);
+        const cb = m.queue.commandBuffer();
+        const e = cb.compute(.serial);
+        fwd.dispatchBf16Proj(m, e, sc.x, if (lrows == 1) (n - 1) * h * 2 else 0, m.weights.head.?, k.ref, 0, lrows, vocab, h, .f32);
+        e.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure()) |msg| {
+            std.log.err("ergo head check failed: {s}", .{msg});
+            return error.GpuFailed;
+        }
+        const got = try self.gpa.alloc(u16, vocab);
+        defer self.gpa.free(got);
+        for (0..lrows) |r| {
+            self.row(sc, r, got);
+            const ref = k.ref.slice(f32, (r + 1) * vocab)[r * vocab ..];
+            var top_ref: usize = 0;
+            var top_got: usize = 0;
+            for (0..vocab) |i| {
+                if (ref[i] > ref[top_ref]) top_ref = i;
+                if (wide(got[i]) > wide(got[top_got])) top_got = i;
+            }
+            var zr: f64 = 0;
+            var zg: f64 = 0;
+            const mr: f64 = ref[top_ref];
+            const mg: f64 = wide(got[top_got]);
+            for (0..vocab) |i| {
+                zr += @exp(@as(f64, ref[i]) - mr);
+                zg += @exp(@as(f64, wide(got[i])) - mg);
+            }
+            var kl: f64 = 0;
+            for (0..vocab) |i| {
+                const lr = @as(f64, ref[i]) - mr - @log(zr);
+                if (lr < -40) continue;
+                kl += @exp(lr) * (lr - (@as(f64, wide(got[i])) - mg - @log(zg)));
+            }
+            k.rows += 1;
+            if (top_ref == top_got) k.same_top += 1;
+            k.kl_sum += kl;
+            k.kl_max = @max(k.kl_max, kl);
+            k.top_gap_sum += (1.0 - @exp(@as(f64, ref[top_got]) - mr)) / zr;
+            k.diff_max = @max(k.diff_max, @abs(@as(f64, ref[top_ref]) - @as(f64, wide(got[top_ref]))));
+        }
+    }
+
+    /// Whether the drafter runs on both ranks.
+    fn shared(self: *const Backend) bool {
+        const d = self.drafter orelse return false;
+        return d.tp_on and self.model.pair != null;
+    }
+
+    fn tell(self: *Backend, op: u32, start: usize, n: usize, flags: u32, arg: u32) !void {
+        if (!self.shared()) return;
+        self.cmd.op = op;
+        self.cmd.start = @intCast(start);
+        self.cmd.n = @intCast(n);
+        self.cmd.flags = flags;
+        self.cmd.ids[0] = arg;
+        try self.model.pair.?.swap(std.mem.asBytes(self.cmd), std.mem.asBytes(self.back));
+    }
+
+    fn absorb(self: *Backend, sc: *st.Scratch, tap_row: usize, start: usize, n: usize) !void {
+        try self.tell(op_absorb, start, n, if (sc == &self.big) 1 else 0, @intCast(tap_row));
+        try self.drafter.?.absorbSlot(0, sc.taps, tap_row, start, n);
     }
 
     /// Tell rank 1 to stop following (rank 0, at close).
@@ -168,7 +313,8 @@ pub const Backend = struct {
         if (self.drafter) |d| {
             // the drafter keeps what it absorbed of the shared prefix; the rest is filled again
             common = @min(common, self.absorbed);
-            if (common == 0) d.reset() else d.ctx_len = common;
+            d.ctx_len = common;
+            try self.tell(op_drafter_len, common, 0, 0, 0);
             self.absorbed = common;
             self.nheld = 0;
         }
@@ -185,14 +331,14 @@ pub const Backend = struct {
             if (s.isCancelled()) return error.Cancelled;
             const n = @min(st.prompt_rows, ids.len - at);
             sc = try self.step(ids[at..][0..n], at, at + n == ids.len, false);
-            if (self.drafter) |d| {
-                try d.absorb(sc.taps, at, n);
+            if (self.drafter != null) {
+                try self.absorb(sc, 0, at, n);
                 self.absorbed = at + n;
             }
             try self.rows.appendSlice(self.gpa, ids[at..][0..n]);
             at += n;
         }
-        words(self.last, sc.logits.slice(f32, vocab));
+        self.row(sc, 0, self.last);
         if (common > 0) std.log.info("ergo: prompt of {d} tokens: {d} already in the cache, {d} filled", .{ ids.len, common, ids.len - common });
     }
 
@@ -217,7 +363,7 @@ pub const Backend = struct {
         self.tap_start = at;
         self.tap_n = 1;
         try self.rows.append(self.gpa, token);
-        words(self.last, sc.logits.slice(f32, vocab));
+        self.row(sc, 0, self.last);
         return try lanes.sampling_row.draw(self.gpa, self.last, self.settings(s.sampling), position, &.{});
     }
 
@@ -251,11 +397,10 @@ pub const Backend = struct {
         for (ids[0..n]) |t| if (t >= vocab) return error.InvalidErgoToken;
         const sc = try self.step(ids[0..n], self.cache.len, true, true);
         try self.rows.appendSlice(self.gpa, ids[0..n]);
-        const all = sc.logits.slice(f32, n * vocab);
         const mask_words = (vocab + 31) / 32;
         for (0..n) |r| {
             const l = self.win[r * vocab ..][0..vocab];
-            words(l, all[r * vocab ..][0..vocab]);
+            self.row(sc, r, l);
             const mask: []const u32 = if (w.masks.len >= (r + 1) * mask_words) w.masks[r * mask_words ..][0..mask_words] else &.{};
             o.sampled[r] = try lanes.sampling_row.draw(self.gpa, l, self.settings(w.stream.sampling), w.positions[r], mask);
             // a row whose draw is not the next row's draft ends the kept rows: the rows after it are not drawn
@@ -292,7 +437,7 @@ pub const Backend = struct {
             if (self.absorbed < len) {
                 // the rows not yet absorbed are the front of the last forward's kept rows
                 if (self.absorbed < self.tap_start or len > self.tap_start + self.tap_n) return error.ErgoTapsNotHeld;
-                try d.absorbSlot(0, self.small.taps, self.absorbed - self.tap_start, self.absorbed, len - self.absorbed);
+                try self.absorb(&self.small, self.absorbed - self.tap_start, self.absorbed, len - self.absorbed);
                 self.absorbed = len;
             }
             if (r.depth == 0) continue;
@@ -303,6 +448,7 @@ pub const Backend = struct {
             };
             var toks: [8]u32 = undefined;
             var conf: [8]f32 = undefined;
+            try self.tell(op_draft, len, 0, 0, anchor);
             try d.draft(anchor, len, &toks, &conf);
             const depth = @min(@as(usize, r.depth), 8, st.window_rows - 1);
             var run: f64 = 1;
@@ -328,6 +474,10 @@ pub const Backend = struct {
         const self = cast(ptr);
         if (self.owner == s) {
             self.owner = null;
+            if (self.check) |*k| if (k.rows > 0) {
+                const nr: f64 = @floatFromInt(k.rows);
+                std.log.info("ergo head check: {d} rows, same top token {d} ({d:.3}%), KL mean {e:.3} max {e:.3}, mean probability given up at the top {e:.3}, top logit off by at most {d:.4}", .{ k.rows, k.same_top, 100.0 * @as(f64, @floatFromInt(k.same_top)) / nr, k.kl_sum / nr, k.kl_max, k.top_gap_sum / nr, k.diff_max });
+            };
             if (self.drafter != null and self.rounds > 0) std.log.info("ergo dspark: {d} verify rounds, {d}/{d} drafts accepted", .{ self.rounds, self.accepted, self.drafted });
             self.rounds = 0;
             self.drafted = 0;
@@ -337,7 +487,14 @@ pub const Backend = struct {
 };
 
 /// Rank 1: run each forward rank 0 names until it says stop (or the link fails).
-pub fn follow(model: *Model, small: *st.Scratch, big: *st.Scratch, cache: *st.Cache, pair: *const tp_mod.Pair, gpa: std.mem.Allocator) !void {
+pub fn follow(model: *Model, small: *st.Scratch, big: *st.Scratch, cache: *st.Cache, pair: *const tp_mod.Pair, drafter: ?*Drafter, gpa: std.mem.Allocator) !void {
+    const vocab: usize = model.config.vocab;
+    const lv: usize = vocab - model.weights.head_v0;
+    const split = model.weights.head_q8_w != null;
+    const half = try gpa.alloc(u16, if (split) lv * st.window_rows else 0);
+    defer gpa.free(half);
+    const got = try gpa.alloc(u16, half.len);
+    defer gpa.free(got);
     const mine = try gpa.create(Cmd);
     defer gpa.destroy(mine);
     const cmd = try gpa.create(Cmd);
@@ -351,9 +508,27 @@ pub fn follow(model: *Model, small: *st.Scratch, big: *st.Scratch, cache: *st.Ca
                 if (n == 0 or n > st.prompt_rows or cmd.start + n > cache.capacity) return error.ErgoBadCommand;
                 cache.len = cmd.start;
                 const sc = if (n > st.window_rows) big else small;
-                try fwd.run(model, sc, cache, cmd.ids[0..n], .{ .head = cmd.flags & flag_head != 0, .all_logits = cmd.flags & flag_all != 0 });
+                const head = cmd.flags & flag_head != 0;
+                const all = cmd.flags & flag_all != 0;
+                try fwd.run(model, sc, cache, cmd.ids[0..n], .{ .head = head, .all_logits = all, .capture_taps = drafter != null, .tap_shift = 1 });
                 cache.len = cmd.start + n;
+                if (head and split) {
+                    const count = logitRows(sc, n, all) * lv;
+                    words(half[0..count], sc.logits.slice(f32, count));
+                    try pair.swap(std.mem.sliceAsBytes(half[0..count]), std.mem.sliceAsBytes(got[0..count]));
+                }
             },
+            op_absorb => {
+                const d = drafter orelse return error.ErgoBadCommand;
+                try d.absorbSlot(0, if (cmd.flags & 1 != 0) big.taps else small.taps, cmd.ids[0], cmd.start, cmd.n);
+            },
+            op_draft => {
+                const d = drafter orelse return error.ErgoBadCommand;
+                var toks: [8]u32 = undefined;
+                var conf: [8]f32 = undefined;
+                try d.draft(cmd.ids[0], cmd.start, &toks, &conf);
+            },
+            op_drafter_len => (drafter orelse return error.ErgoBadCommand).ctx_len = cmd.start,
             op_stop => return,
             else => return error.ErgoBadCommand,
         }

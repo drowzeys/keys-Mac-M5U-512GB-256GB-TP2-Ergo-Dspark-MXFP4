@@ -3,16 +3,19 @@
 #
 #   ergo/serve_pair.sh [--context N] [--port N] [--no-dspark] [--stop] [NAME=VALUE ...]
 #
-# Run on the 512 GB Mac from the repository root, with ergo/pair.conf filled in (ergo/oneshot-ergo.sh writes it) and
-# after `zig build native -Doptimize=ReleaseFast`. The server answers on http://127.0.0.1:PORT/v1 (default 8040)
+# Run on the 512 GB Mac from the repository root, with ergo/pair.conf filled in and the server binary in place
+# (ergo/oneshot-ergo.sh does both from the prebuilt bundle; or `zig build native -Doptimize=ReleaseFast`). The server answers on http://127.0.0.1:PORT/v1 (default 8040)
 # of the 512 GB Mac and runs until Ctrl-C or --stop. One request is served at a time; a follow-up turn reuses the
 # rows its prompt shares with the last request.
 #
 # Routing is stock (all 8 routed experts). Sampling defaults come from the model's generation_config.json
 # (temperature 1.0, top_p 0.99); a sampled request that names no top_k draws among the 1,024 likeliest tokens
-# (ERGO_TOP_K=0: the whole vocabulary, about 13 ms a token slower). The Ergo-dspark drafter (DSPARK in pair.conf)
-# proposes up to eight tokens a round on the 512 GB Mac and the target verifies them; --no-dspark serves without
-# it. ERGO_DSPARK_FLOOR=0.5 (default) is the drafter confidence below which a draft is not sent to be verified.
+# (ERGO_TOP_K=0: the whole vocabulary, about 13 ms a token slower). The output head runs as two 8-bit halves, one on
+# each Mac, and the 256 GB Mac sends its half's scores over the link (ERGO_NO_TP_HEAD=1: the head as stored, on the
+# 512 GB Mac alone, 4 to 8 tok/s slower; ERGO_HEAD_CHECK=1: both, with their difference logged per request). The
+# Ergo-dspark drafter (DSPARK in pair.conf, the same folder on both Macs or PEER_DSPARK) proposes up to eight tokens
+# a round across both Macs and the target verifies them; --no-dspark serves without it. ERGO_DSPARK_FLOOR=0.5
+# (default) is the drafter confidence below which a draft is not sent to be verified.
 # Logs: run/serve-r0.log, run/serve-r1.log. Nothing here uses sudo. Each rank runs under ergo/memguard.py.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -28,7 +31,7 @@ while [ $# -gt 0 ]; do
     --port) PORT="$2"; shift ;;
     --stop) STOP=1 ;;
     --no-dspark) DRAFT=0 ;;
-    -h|--help) sed -n 2,16p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,19p "$0"; exit 0 ;;
     *=*) EXTRA="$EXTRA $1" ;;
     *) echo "unknown option $1"; exit 2 ;;
   esac
@@ -41,7 +44,7 @@ if [ "$STOP" -eq 1 ]; then
   $SSH "$PEER" "pkill -f $PEER_DIR/tensorfold-native" || true
   exit 0
 fi
-[ -x "$BIN" ] || { echo "build first: zig build native -Doptimize=ReleaseFast"; exit 2; }
+[ -x "$BIN" ] || { echo "no server binary: run ergo/oneshot-ergo.sh (prebuilt) or zig build native -Doptimize=ReleaseFast"; exit 2; }
 if pgrep -f "[t]ensorfold-native serve" >/dev/null || [ "$(pgrep -f "[e]rgo/serve_pair.sh" | grep -v "^$$\$" | wc -l | tr -d ' ')" -gt 1 ]; then
   echo "a server or another serve_pair.sh is still running here; run ergo/serve_pair.sh --stop and wait for it to exit"; exit 2
 fi
@@ -77,8 +80,10 @@ scp -q -o BatchMode=yes "$MODEL/config.json" "$MODEL/generation_config.json" "$M
   "$MODEL/tokenizer.json" "$MODEL/tokenizer_config.json" "$MODEL/chat_template.jinja" "$PEER:$PEER_DIR/meta/" < /dev/null
 
 ARGS="--name ergo --host 127.0.0.1 --context $CTX --parallel 1 --prompt-cache-gib 0 --no-update-check"
-COMMON="ERGO_TP_EXPERTS=${EXPERTS:-174}$EXTRA"
-$SSH "$PEER" "script -q /dev/null bash -c 'env ERGO_REMOTE_SHARDS=$REMOTE_SPEC ERGO_TP_SETTINGS=$PEER_DIR/serve-tp1.json ERGO_TP_RANK=1 $COMMON $PEER_DIR/tensorfold-native serve $PEER_DIR/meta $ARGS --port $((PORT + 1)) & Q=\$!; python3 $PEER_DIR/memguard.py --pid \$Q --min-gb ${GUARD_B:-42} >$PEER_DIR/memguard.log 2>&1 & G=\$!; wait \$Q; RC=\$?; kill \$G 2>/dev/null; exit \$RC' < /dev/null" \
+COMMON="ERGO_TP_EXPERTS=${EXPERTS:-174} ERGO_DSPARK_Q=${DSPARK_Q:-4}$EXTRA"
+# the drafter runs on both Macs: the 256 GB Mac reads it from PEER_DSPARK (default: the same path as DSPARK)
+[ "$DRAFT" -eq 1 ] && R1="ERGO_DSPARK=${PEER_DSPARK:-$DSPARK} " || R1=""
+$SSH "$PEER" "script -q /dev/null bash -c 'env ERGO_REMOTE_SHARDS=$REMOTE_SPEC ERGO_TP_SETTINGS=$PEER_DIR/serve-tp1.json ERGO_TP_RANK=1 $R1$COMMON $PEER_DIR/tensorfold-native serve $PEER_DIR/meta $ARGS --port $((PORT + 1)) & Q=\$!; python3 $PEER_DIR/memguard.py --pid \$Q --min-gb ${GUARD_B:-42} >$PEER_DIR/memguard.log 2>&1 & G=\$!; wait \$Q; RC=\$?; kill \$G 2>/dev/null; exit \$RC' < /dev/null" \
   > "$RUN/serve-r1.log" 2>&1 &
 P1=$!
 trap '$SSH "$PEER" "pkill -f $PEER_DIR/tensorfold-native" 2>/dev/null || true' EXIT

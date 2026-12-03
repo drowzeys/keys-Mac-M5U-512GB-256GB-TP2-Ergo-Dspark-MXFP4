@@ -78,7 +78,7 @@ const Stub = struct {
 fn follow(h: *Host) void {
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
-    ergo.serve.follow(h.model, &h.be.small, &h.be.big, &h.be.cache, &h.link, h.gpa) catch |err| std.log.err("ergo rank 1: following rank 0 ended: {s}", .{@errorName(err)});
+    ergo.serve.follow(h.model, &h.be.small, &h.be.big, &h.be.cache, &h.link, h.drafter, h.gpa) catch |err| std.log.err("ergo rank 1: following rank 0 ended: {s}", .{@errorName(err)});
 }
 
 fn envInt(name: [*:0]const u8) ?u64 {
@@ -97,8 +97,8 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     const layers: ?u32 = if (envInt("ERGO_LAYERS")) |n| @intCast(n) else null;
-    // sampling reads every logit on rank 0: the whole output head there, as stored (not the two 8-bit halves)
-    _ = setenv("ERGO_NO_TP_HEAD", "1", 1);
+    // on a pair the output head is two 8-bit halves, one a rank, and rank 1 sends its half's logits to rank 0
+    // (ERGO_NO_TP_HEAD=1: the whole head as stored on rank 0; ERGO_HEAD_CHECK=1: both, compared)
     if (layers != null) _ = setenv("ERGO_LOAD_HEAD", "1", 1);
     const model = ergo.Model.load(gpa, io, o.dir, .{ .layers = layers, .tp_ranks = if (two) 2 else 1, .tp_rank = rank }) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "Amazon Ergo at {s} cannot load ({s})", .{ o.dir, @errorName(err) });
@@ -126,7 +126,9 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     h.drafter = null;
     // ERGO_DSPARK=<Ergo-dspark folder>: the drafter, on the Mac that serves; ERGO_DSPARK_FLOOR (default 0.5, "off" for
     // none): a draft is verified only while the drafter's running confidence stays at the floor or more
-    if (rank == 0) if (std.c.getenv("ERGO_DSPARK")) |dv| {
+    // with the split head the drafter is split over both ranks too (ERGO_NO_TP_DSPARK=1: on rank 0 alone)
+    const both = two and model.weights.head_q8_w != null and std.c.getenv("ERGO_NO_TP_DSPARK") == null;
+    if (rank == 0 or both) if (std.c.getenv("ERGO_DSPARK")) |dv| {
         const ddir = std.mem.span(dv);
         h.drafter = ergo.dspark.Drafter.init(gpa, io, model, ddir) catch |err| {
             problem.* = try std.fmt.allocPrint(a, "ERGO_DSPARK={s}: the drafter cannot load ({s})", .{ ddir, @errorName(err) });
