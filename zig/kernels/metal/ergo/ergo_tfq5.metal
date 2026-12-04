@@ -367,22 +367,26 @@ kernel void ergo_tfq5_down_slot(
 
 // Specialized rate_x2=6 (3.0 bpw Ergo-TFQ-Balanced):
 //   - Zero-switch-bloat dedicated kernel + hardware constant-cache LUT + 8-block parallel FWHT prefetch
+template <typename LutPtr>
 inline void tfq5_decode_r6_fast(
-    const device uint* tw_ptr, constant half* lut_fp16,
+    const device uint* tw_ptr, LutPtr lut_fp16,
     ushort lane, ushort widx, ushort widx_m1, uint off,
     thread half (&wv)[8]
 ) {
     const uint t0 = (lane == 0u) ? 0x00005A5Au : tw_ptr[widx_m1];
     const uint t1 = tw_ptr[widx];
-    const uint t2 = (lane < 31u) ? tw_ptr[widx + 1u] : 0u;
-    const ulong hi = (ulong(t0) << 32) | ulong(t1);
-    const ulong bits = (hi << off) | ((ulong(t2) << off) >> 32);
-    TFQ5_UNROLL for (uint pair = 0u; pair < 4u; ++pair) {
-        const uint se = uint((bits >> (48u - pair * 6u)) & 0xFFFFul);
-        const uint so = uint((bits >> (45u - pair * 6u)) & 0xFFFFul);
-        wv[2u * pair + 0u] = lut_fp16[(se * 0x61C88647u) >> 21];
-        wv[2u * pair + 1u] = lut_fp16[(so * 0x61C88647u) >> 21];
-    }
+    // Pure 32-bit bit-window extraction with zero t2 load!
+    // off is always in {3, 11, 19, 27}; all 37 bits [63..27] reside strictly inside (t0, t1) since 64 - 27 == 37.
+    const uint b_top = (t0 << off) | (t1 >> (32u - off));
+    const uint b_mid = (b_top << 5) | ((t1 << off) >> 27);
+    wv[0] = lut_fp16[(extract_bits(b_top, 16u, 16u) * 0x61C88647u) >> 21];
+    wv[1] = lut_fp16[(extract_bits(b_top, 13u, 16u) * 0x61C88647u) >> 21];
+    wv[2] = lut_fp16[(extract_bits(b_top, 10u, 16u) * 0x61C88647u) >> 21];
+    wv[3] = lut_fp16[(extract_bits(b_top,  7u, 16u) * 0x61C88647u) >> 21];
+    wv[4] = lut_fp16[(extract_bits(b_top,  4u, 16u) * 0x61C88647u) >> 21];
+    wv[5] = lut_fp16[(extract_bits(b_top,  1u, 16u) * 0x61C88647u) >> 21];
+    wv[6] = lut_fp16[(extract_bits(b_mid,  3u, 16u) * 0x61C88647u) >> 21];
+    wv[7] = lut_fp16[(extract_bits(b_mid,  0u, 16u) * 0x61C88647u) >> 21];
 }
 
 template <bool IS_UP>
@@ -1384,7 +1388,7 @@ kernel void ergo_tfq5_reduce_y_up(
     ergo_tfq5_reduce_y_impl<true>(part, su_sv, descs, slots, nslots, pairs, tids, Y, a, gid, lane);
 }
 
-// Minimal-register bn==1 specialized kernel for n==1 (identical FP32 math to h32 bn==1!)
+// Minimal-register bn==1 specialized kernel for n==1 (identical math to h32 bn==1!)
 kernel void ergo_tfq5_splitk_r6_h32_b1(
     const device float* X_rot          [[buffer(0)]],
     const device uint* W               [[buffer(1)]],
@@ -1396,11 +1400,13 @@ kernel void ergo_tfq5_splitk_r6_h32_b1(
     device float* part                 [[buffer(7)]],
     constant ErgoTfq5SplitArgs& a      [[buffer(8)]],
     uint3 gid                          [[threadgroup_position_in_grid]],
+    ushort sg                          [[simdgroup_index_in_threadgroup]],
+    ushort nsg                         [[simdgroups_per_threadgroup]],
     ushort lane                        [[thread_index_in_simdgroup]]
 ) {
     const uint slot = gid.y;
     if (slot >= nslots[0]) return;
-    const uint global_tr = gid.x;
+    const uint global_tr = gid.x * uint(nsg) + uint(sg);
     const uint rb = global_tr >> 3;
     const uint tr = global_tr & 7u;
     if (rb * 128u >= a.N) return;
@@ -1452,7 +1458,7 @@ kernel void ergo_tfq5_splitk_r6_h32_b1(
     }
 }
 
-// Grid: (N / 16, max_slots, ksplit) of 32 threads (1 simdgroup/TG, 4 KiB fp16 LUT, 0 TG mem, 0 barriers!)
+// Grid: (N / (16*nsg), max_slots, ksplit) of 32*nsg threads (co-located tr=0..nsg-1 on 1 GPU core, 4 KiB fp16 constant LUT, 0 TG mem, 0 barriers!)
 kernel void ergo_tfq5_splitk_r6_h32(
     const device float* X_rot          [[buffer(0)]],
     const device uint* W               [[buffer(1)]],
@@ -1464,11 +1470,13 @@ kernel void ergo_tfq5_splitk_r6_h32(
     device float* part                 [[buffer(7)]],
     constant ErgoTfq5SplitArgs& a      [[buffer(8)]],
     uint3 gid                          [[threadgroup_position_in_grid]],
+    ushort sg                          [[simdgroup_index_in_threadgroup]],
+    ushort nsg                         [[simdgroups_per_threadgroup]],
     ushort lane                        [[thread_index_in_simdgroup]]
 ) {
     const uint slot = gid.y;
     if (slot >= nslots[0]) return;
-    const uint global_tr = gid.x;
+    const uint global_tr = gid.x * uint(nsg) + uint(sg);
     const uint rb = global_tr >> 3;
     const uint tr = global_tr & 7u;
     if (rb * 128u >= a.N) return;

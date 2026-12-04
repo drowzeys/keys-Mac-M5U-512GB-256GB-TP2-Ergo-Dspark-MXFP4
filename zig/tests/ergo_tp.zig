@@ -77,11 +77,13 @@ fn digest(bytes: []const u8) u64 {
 }
 
 
-fn pickBayesDepth(confs: []const f32, max_k: usize, base_ms: f64, slope_ms: f64, is_tfq: bool, cal0: f64, cal_t: f64) usize {
+fn pickBayesDepth(confs: []const f32, max_k: usize, base_ms: f64, slope_ms: f64, is_tfq: bool, tp_on: bool, cal0: f64, cal_t: f64) usize {
     // Maximize E[tokens(k)] / cost_ms(k) over k in 0..max_k using 2-bucket martingale calibration.
-    // On TFQ5 v3.2, uses the exact measured 64L step curve (k=0: 51.6ms, k=1: 56.8ms (+5.2ms!), k=2: 69.1ms, ..., k=8: 152.2ms).
-    const tfq_tbl = [9]f64{ 48.5, 56.0, 68.5, 82.0, 95.5, 109.0, 122.5, 136.0, 149.5 };
-    const use_tbl = is_tfq and slope_ms > 13.0;
+    // Uses the exact measured 64L step curve for TP=2 vs single 512 GB Mac Studio.
+    const tfq_tbl_2m = [9]f64{ 48.5, 56.0, 68.5, 82.0, 95.5, 109.0, 122.5, 136.0, 149.5 };
+    const tfq_tbl_1m = [9]f64{ 62.3, 87.5, 106.0, 124.5, 143.0, 161.5, 180.0, 198.5, 217.0 };
+    const tfq_tbl = if (tp_on) tfq_tbl_2m else tfq_tbl_1m;
+    const use_tbl = is_tfq and ((tp_on and slope_ms > 13.0) or (!tp_on and slope_ms > 18.0));
     const c0: f64 = if (use_tbl) tfq_tbl[0] else base_ms;
     var best_k: usize = 0;
     var best_tps: f64 = 1.0 / c0;
@@ -290,7 +292,7 @@ fn runGen(
                                 }
                                 break :blk k;
                             },
-                            .dspark_bayes, .dspark_tree => pickBayesDepth(confs[0..mk], mk, base_ms, slope_ms, use_cal, cal0, cal_t),
+                            .dspark_bayes, .dspark_tree => pickBayesDepth(confs[0..mk], mk, base_ms, slope_ms, use_cal, m.tp.on(), cal0, cal_t),
                             .plain => 0,
                         };
                         if (use_cal and mode == .dspark_bayes and kd == 0) {
@@ -596,7 +598,7 @@ fn runConc(
                     const td0 = nowNs();
                     try drafter.?.draftSlot(sid, last_tok[sid], seq_len[sid], &drafts_all[ai], &cf);
                     t_dr += since(td0);
-                    kd = if (policy == .flat8) mk else pickBayesDepth(cf[0..mk], mk, 51.6, if (m.config.is_tfq5) 14.0 else 8.5, m.config.is_tfq5, 1.0, 1.0);
+                    kd = if (policy == .flat8) mk else pickBayesDepth(cf[0..mk], mk, if (m.tp.on()) 51.6 else 70.0, if (m.config.is_tfq5) (if (m.tp.on()) 14.0 else 21.5) else 8.5, m.config.is_tfq5, m.tp.on(), 1.0, 1.0);
                 }
                 row_off[ai] = nv;
                 k_per[ai] = kd;
@@ -962,11 +964,12 @@ pub fn main(init: std.process.Init) !void {
             }
             if (dspark_dir != null) {
                 const is_tfq = m.config.is_tfq5;
-                const b_base: f64 = if (is_tfq) 51.6 else 52.0;
-                const b_slope: f64 = if (is_tfq) 14.0 else 7.5;
+                const tp_on = m.tp.on();
+                const b_base: f64 = if (is_tfq) (if (tp_on) 51.6 else 70.0) else 52.0;
+                const b_slope: f64 = if (is_tfq) (if (tp_on) 14.0 else 21.5) else 7.5;
                 const fl_val: f64 = if (is_tfq) 0.52 else 0.50;
-                const ag_base: f64 = if (is_tfq) 51.6 else 55.0;
-                const ag_slope: f64 = if (is_tfq) 11.0 else 6.5;
+                const ag_base: f64 = if (is_tfq) (if (tp_on) 51.6 else 70.0) else 55.0;
+                const ag_slope: f64 = if (is_tfq) (if (tp_on) 11.0 else 17.5) else 6.5;
                 const r_by = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_bayes, max_gen, 8, fl_val, b_base, b_slope, true, null, false);
                 if (m.tp.rank == 0) {
                     printGenResult(try std.fmt.allocPrint(a, "{s} DSPARK_BAYES", .{cs.name}), r_by, true);

@@ -114,12 +114,13 @@ fn dispatchProjMaybeQ8(m: *const Model, e: mtl.ComputeEncoder, x: mtl.Buffer, x_
             e.dispatchGroups(mtl.Size.of((n + 63) / 64, (rows + 31) / 32, 1), mtl.Size.of(128, 1, 1));
         } else {
             const use_old_q8 = platform.c.getenv("ERGO_OLD_Q8_MV") != null;
-            const pk: K = if (use_old_q8 or rows == 1)
+            const use_fast_q8 = (!use_old_q8) and (rows <= 9);
+            const pk: K = if (!use_fast_q8)
                 switch (mode) { .bf16 => .q8_mv_bf16, .relu2 => .q8_mv_relu2, .f32 => .q8_mv_f32 }
             else switch (mode) {
-                .bf16 => if (rows == 2) .q8_mv_bf16_r2 else if (rows == 3) .q8_mv_bf16_r3 else if (rows == 4) .q8_mv_bf16_r4 else if (rows <= 9) .q8_mv_bf16_r9 else .q8_mv_bf16,
-                .relu2 => if (rows == 2) .q8_mv_relu2_r2 else if (rows == 3) .q8_mv_relu2_r3 else if (rows == 4) .q8_mv_relu2_r4 else if (rows <= 9) .q8_mv_relu2_r9 else .q8_mv_relu2,
-                .f32 => if (rows == 2) .q8_mv_f32_r2 else if (rows == 3) .q8_mv_f32_r3 else if (rows == 4) .q8_mv_f32_r4 else if (rows <= 9) .q8_mv_f32_r9 else .q8_mv_f32,
+                .bf16 => if (rows == 1) .q8_mv_bf16_r1 else if (rows == 2) .q8_mv_bf16_r2 else if (rows == 3) .q8_mv_bf16_r3 else if (rows == 4) .q8_mv_bf16_r4 else .q8_mv_bf16_r9,
+                .relu2 => if (rows == 1) .q8_mv_relu2_r1 else if (rows == 2) .q8_mv_relu2_r2 else if (rows == 3) .q8_mv_relu2_r3 else if (rows == 4) .q8_mv_relu2_r4 else .q8_mv_relu2_r9,
+                .f32 => if (rows == 1) .q8_mv_f32_r1 else if (rows == 2) .q8_mv_f32_r2 else if (rows == 3) .q8_mv_f32_r3 else if (rows == 4) .q8_mv_f32_r4 else .q8_mv_f32_r9,
             };
             e.setPipeline(m.pipe(pk));
             e.setBuffer(x, x_off, 0);
@@ -127,7 +128,12 @@ fn dispatchProjMaybeQ8(m: *const Model, e: mtl.ComputeEncoder, x: mtl.Buffer, x_
             e.setBuffer(w, s_off, 2);
             e.setBuffer(y, y_off, 3);
             e.setValue(qa, 4);
-            e.dispatchGroups(mtl.Size.of((n + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+            if (use_fast_q8) {
+                const q8_sg: usize = if (platform.c.getenv("ERGO_Q8_SG")) |v| @min(@as(usize, 8), @max(@as(usize, 1), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4)) else 4;
+                e.dispatchGroups(mtl.Size.of((n + q8_sg - 1) / q8_sg, 1, 1), mtl.Size.of(q8_sg * 32, 1, 1));
+            } else {
+                e.dispatchGroups(mtl.Size.of((n + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+            }
         }
     } else {
         dispatchBf16Proj(m, e, x, x_off, w, y, y_off, rows, n, k, switch (mode) { .bf16 => .bf16, .relu2 => .relu2, .f32 => .f32 });
@@ -667,8 +673,9 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                         e.setBuffer(s.nslots, 0, 6);
                         e.setBuffer(s.tfq_part, 0, 7);
                         e.setValue(sa_up, 8);
+                        const tfq_sg: usize = if (platform.c.getenv("ERGO_TFQ5_SG")) |v| @min(@as(usize, 8), @max(@as(usize, 1), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4)) else 4;
                         if (use_h32) {
-                            e.dispatchGroups(mtl.Size.of(c.moe_inter / 16, max_slots, ksplit), mtl.Size.of(32, 1, 1));
+                            e.dispatchGroups(mtl.Size.of((c.moe_inter / 16 + tfq_sg - 1) / tfq_sg, max_slots, ksplit), mtl.Size.of(tfq_sg * 32, 1, 1));
                         } else {
                             e.dispatchGroups(mtl.Size.of(c.moe_inter / 64, max_slots, ksplit), mtl.Size.of(128, 1, 1));
                         }
@@ -701,7 +708,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                         e.setBuffer(s.tfq_part, 0, 7);
                         e.setValue(sa_dn, 8);
                         if (use_h32) {
-                            e.dispatchGroups(mtl.Size.of(c.hidden / 16, max_slots, ksplit), mtl.Size.of(32, 1, 1));
+                            e.dispatchGroups(mtl.Size.of((c.hidden / 16 + tfq_sg - 1) / tfq_sg, max_slots, ksplit), mtl.Size.of(tfq_sg * 32, 1, 1));
                         } else {
                             e.dispatchGroups(mtl.Size.of(c.hidden / 64, max_slots, ksplit), mtl.Size.of(128, 1, 1));
                         }
@@ -1104,7 +1111,8 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
             const lrows = if (out.all_logits and n <= s.logits_rows) n else 1;
             const x_off = if (lrows == 1) (n - 1) * h * 2 else 0;
             const lv: u32 = m.weights.head_v1 - m.weights.head_v0;
-            const hpk: K = if (platform.c.getenv("ERGO_OLD_Q8_MV") != null)
+            const use_fast_head = (platform.c.getenv("ERGO_OLD_Q8_MV") == null) and (lrows <= 9);
+            const hpk: K = if (!use_fast_head)
                 .q8_mv_f32
             else if (lrows == 1)
                 .q8_mv_f32_r1
@@ -1114,17 +1122,20 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                 .q8_mv_f32_r3
             else if (lrows == 4)
                 .q8_mv_f32_r4
-            else if (lrows <= 9)
-                .q8_mv_f32_r9
             else
-                .q8_mv_f32;
+                .q8_mv_f32_r9;
             e.setPipeline(m.pipe(hpk));
             e.setBuffer(s.x, x_off, 0);
             e.setBuffer(hqw, 0, 1);
             e.setBuffer(m.weights.head_q8_s.?, 0, 2);
             e.setBuffer(s.logits, 0, 3);
             e.setValue(extern struct { rows: u32, n: u32, k: u32, pad: u32 }{ .rows = @intCast(lrows), .n = lv, .k = c.hidden, .pad = 0 }, 4);
-            e.dispatchGroups(mtl.Size.of((lv + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+            if (use_fast_head) {
+                const q8_sg: usize = if (platform.c.getenv("ERGO_Q8_SG")) |v| @min(@as(usize, 8), @max(@as(usize, 1), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4)) else 4;
+                e.dispatchGroups(mtl.Size.of((lv + q8_sg - 1) / q8_sg, 1, 1), mtl.Size.of(q8_sg * 32, 1, 1));
+            } else {
+                e.dispatchGroups(mtl.Size.of((lv + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+            }
             e.barrier();
             e.setPipeline(m.pipe(.argmax_val_f32));
             e.setBuffer(s.logits, 0, 0);

@@ -1137,16 +1137,21 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
     const norm = try sh_norm.loadFull(device, "norm.weight", &total_bytes);
     errdefer norm.deinit();
     const want_head = (n_layers == c.layers or platform.c.getenv("ERGO_LOAD_HEAD") != null);
-    const use_tp_head_q8 = want_head and tp.on() and platform.c.getenv("ERGO_NO_TP_HEAD") == null;
+    const use_head_q8 = want_head and platform.c.getenv("ERGO_NO_TP_HEAD") == null and platform.c.getenv("ERGO_NO_Q8_HEAD") == null;
     var head: ?mtl.Buffer = null;
     var head_q8_w: ?mtl.Buffer = null;
     var head_q8_s: ?mtl.Buffer = null;
     var head_v0: u32 = 0;
     var head_v1: u32 = 0;
-    if (use_tp_head_q8) {
-        const half_v: u32 = c.vocab / 2;
-        head_v0 = if (tp.rank == 0) 0 else half_v;
-        head_v1 = if (tp.rank == 0) half_v else c.vocab;
+    if (use_head_q8) {
+        if (tp.on()) {
+            const half_v: u32 = c.vocab / 2;
+            head_v0 = if (tp.rank == 0) 0 else half_v;
+            head_v1 = if (tp.rank == 0) half_v else c.vocab;
+        } else {
+            head_v0 = 0;
+            head_v1 = c.vocab;
+        }
         const hq = try loadHeadQ8Slice(gpa, device, sh_head, head_v0, head_v1, c.hidden, &total_bytes);
         head_q8_w = hq.w;
         head_q8_s = hq.s;

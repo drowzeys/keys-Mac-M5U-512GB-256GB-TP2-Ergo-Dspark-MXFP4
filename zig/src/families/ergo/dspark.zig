@@ -417,7 +417,7 @@ pub const Drafter = struct {
             };
         }
         var head_q: ?QMat = null;
-        if (!tp_on and q_bits != 16) {
+        if (!tp_on and q_bits != 16 and target.weights.head_q8_w == null) {
             if (target.weights.head) |hw| {
                 head_q = try quantizeBuf(dev, hw.contents()[0 .. @as(usize, c.vocab) * h * 2], c.vocab, h, q_bits, &wbytes);
             } else if (platform.c.getenv("ERGO_MODEL_DIR")) |mdir| {
@@ -644,14 +644,19 @@ pub const Drafter = struct {
                     e.setValue(fca, 4);
                     e.dispatchGroups(mtl.Size.of((h + 63) / 64, (m + 31) / 32, 1), mtl.Size.of(128, 1, 1));
                 } else {
-                    const pk: mdl.Kernel = if (m == 1) .q8_mv_bf16 else if (m == 2) .q8_mv_bf16_r2 else if (m == 3) .q8_mv_bf16_r3 else if (m == 4) .q8_mv_bf16_r4 else if (m <= 9) .q8_mv_bf16_r9 else .q8_mv_bf16;
+                    const fast_fc = m <= 9;
+                    const pk: mdl.Kernel = if (m == 1) .q8_mv_bf16_r1 else if (m == 2) .q8_mv_bf16_r2 else if (m == 3) .q8_mv_bf16_r3 else if (m == 4) .q8_mv_bf16_r4 else if (m <= 9) .q8_mv_bf16_r9 else .q8_mv_bf16;
                     e.setPipeline(d.target.pipe(pk));
                     e.setBuffer(taps, (tap_row_off + off) * row_bytes, 0);
                     e.setBuffer(d.fc.w, 0, 1);
                     e.setBuffer(d.fc.s.?, 0, 2);
                     e.setBuffer(d.fcx, 0, 3);
                     e.setValue(fca, 4);
-                    e.dispatchGroups(mtl.Size.of((h + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+                    if (fast_fc) {
+                        e.dispatchGroups(mtl.Size.of((h + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+                    } else {
+                        e.dispatchGroups(mtl.Size.of((h + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+                    }
                 }
             } else {
                 fwd.dispatchBf16Proj(d.target, e, taps, (tap_row_off + off) * row_bytes, d.fc.w, d.fcx, 0, m, h, 5 * h, .bf16);
@@ -916,7 +921,11 @@ pub const Drafter = struct {
             e.setBuffer(d.target.weights.head_q8_s.?, 0, 2);
             e.setBuffer(d.logits, 0, 3);
             e.setValue(DsQArgs{ .rows = @intCast(B), .n = lv, .k = c.hidden }, 4);
-            e.dispatchGroups(mtl.Size.of((lv + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+            if (B == 8) {
+                e.dispatchGroups(mtl.Size.of((lv + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+            } else {
+                e.dispatchGroups(mtl.Size.of((lv + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+            }
             e.barrier();
 
             const chunks1: u32 = (lv + 2047) / 2048;
@@ -1046,7 +1055,23 @@ pub const Drafter = struct {
             e.dispatchGroups(mtl.Size.of(B, 1, 1), mtl.Size.of(1024, 1, 1));
             e.barrier();
 
-            if (d.head_q) |hq| d.dispatchQ(e, d.x, hq, d.logits, 0, B, c.vocab, h, true) else fwd.dispatchBf16Proj(d.target, e, d.x, 0, d.target.weights.head.?, d.logits, 0, B, c.vocab, h, .f32);
+            if (d.target.weights.head_q8_w) |hqw| {
+                e.setPipeline(d.target.pipe(if (B == 8) .q8_mv_f32_r8 else .q8_mv_f32_r9));
+                e.setBuffer(d.x, 0, 0);
+                e.setBuffer(hqw, 0, 1);
+                e.setBuffer(d.target.weights.head_q8_s.?, 0, 2);
+                e.setBuffer(d.logits, 0, 3);
+                e.setValue(DsQArgs{ .rows = @intCast(B), .n = c.vocab, .k = c.hidden }, 4);
+                if (B == 8) {
+                    e.dispatchGroups(mtl.Size.of((c.vocab + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+                } else {
+                    e.dispatchGroups(mtl.Size.of((c.vocab + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+                }
+            } else if (d.head_q) |hq| {
+                d.dispatchQ(e, d.x, hq, d.logits, 0, B, c.vocab, h, true);
+            } else {
+                fwd.dispatchBf16Proj(d.target, e, d.x, 0, d.target.weights.head.?, d.logits, 0, B, c.vocab, h, .f32);
+            }
             e.barrier();
 
             const chunks1: u32 = (c.vocab + 2047) / 2048;

@@ -7,10 +7,15 @@
 # M5 Ultra NAX TFQ5 + Q8 dense kernels, TP-sharded Q8 lm_head, TP-sharded Q4/Q8 Ergo-dspark, Group-32 INT8 prefill RDMA,
 # NAX ring attention, and Keys-Concurrency-Patch.
 #
-#   ergo/oneshot-ergo.sh --peer USER@SECOND_MAC [options]
+#   ergo/oneshot-ergo.sh --single [options]              # single 512 GB M5 Ultra Mac Studio (Ergo-TFQ-Balanced, no second Mac!)
+#   ergo/oneshot-ergo.sh --peer USER@SECOND_MAC [options] # two M5 Ultra Mac Studios (512 GB + 256 GB, TP=2 over 4x TB5 RDMA)
 #
-# Run it on the 512 GB Mac from a clone of this repository. USER@SECOND_MAC is the 256 GB Mac, reachable over ssh
-# without a password. By default this downloads the prebuilt macOS ARM64 binaries (no Zig or Xcode build needed).
+# Run it on the 512 GB Mac from a clone of this repository. Pass --single to run entirely on one 512 GB M5 Ultra Mac
+# Studio (~413 GiB wired, ~98 GiB free, no RDMA needed), or --peer USER@SECOND_MAC for TP=2 across two Macs.
+# By default this downloads the prebuilt macOS ARM64 binaries (no Zig or Xcode build needed).
+#
+#   --single             run entirely on this single 512 GB M5 Ultra Mac Studio (requires TensorFold/Ergo-TFQ-Balanced, no RDMA!)
+#   --peer USER@MAC      second 256 GB M5 Ultra Mac for TP=2 over 4x Thunderbolt 5 RDMA
 #
 #   --model DIR          existing download of TensorFold/Ergo-TFQ-Balanced (426 GB) or Amazon-FMR/Ergo (583 GB)
 #   --model-format FMT   tfq5 (default: TensorFold/Ergo-TFQ-Balanced, 426 GB, even TP=2) or mxfp4 (Amazon-FMR/Ergo, 583 GB)
@@ -40,13 +45,14 @@ MIN_MACOS="27.2.1"; MIN_RAM0_GB=500; MIN_RAM1_GB=250; WIRED0_MB=500000; WIRED1_M
 GUARD0_GB=45; GUARD1_GB=42; SHARD_PORT=7496
 
 # Prebuilt macOS ARM64 bundle v3.2-tfq-30plus (tensorfold-native + tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib; SHA-256 pinned)
-BUNDLE_URL="https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/download/v3.2-tfq-30plus/ergo-tfq-even-macos-arm64-v3.2.tar.gz"
-BUNDLE_SHA256="439fd779ef8aa5b0c4e4f32d60577acfc30bf5ba8c3504240399484a10ecea3a"
+BUNDLE_URL="https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/download/v3.3-single-512gb/ergo-tfq-even-macos-arm64-v3.3.tar.gz"
+BUNDLE_SHA256="2f964724440111e537e54e4a6ce9a4737dcdf28dda59f411db4071d8a9e7ff67"
 LIB_DIR=".local/opt/ergo-pair"   # under each Mac's home folder
 
-PEER=""; MODEL=""; FMT="tfq5"; DSPARK=""; MODELS="$HOME/models"; WHAT=champion; MODE=stock; EXPERTS=""; DSPARK_Q=4; BUILD=0; DRY=0
+SINGLE=0; PEER=""; MODEL=""; FMT="tfq5"; DSPARK=""; MODELS="$HOME/models"; WHAT=champion; MODE=stock; EXPERTS=""; DSPARK_Q=4; BUILD=0; DRY=0
 while [ $# -gt 0 ]; do
   case "$1" in
+    --single) SINGLE=1 ;;
     --peer) PEER="$2"; shift ;;
     --model) MODEL="$2"; shift ;;
     --model-format) FMT="$2"; shift ;;
@@ -63,7 +69,11 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-[ -n "$PEER" ] || { echo "--peer USER@SECOND_MAC is required (the 256 GB Mac, reachable over ssh without a password)"; exit 2; }
+if [ "$SINGLE" -eq 0 ]; then
+  [ -n "$PEER" ] || { echo "pass --single (for one 512 GB M5 Ultra Mac) or --peer USER@SECOND_MAC (for two Macs)"; exit 2; }
+else
+  FMT="tfq5"
+fi
 case "$WHAT" in serve|champion|pack|prune-sweep|sweep|conc|smoke|none) ;; *) echo "--run must be serve, champion, pack, prune-sweep, sweep, conc, smoke or none"; exit 2 ;; esac
 case "$FMT" in tfq5|mxfp4) ;; *) echo "--model-format must be tfq5 or mxfp4"; exit 2 ;; esac
 case "$MODE" in stock|pruned) ;; *) echo "--mode must be stock or pruned"; exit 2 ;; esac
@@ -98,7 +108,7 @@ check_mac() {  # check_mac LABEL RUNNER MIN_GB WIRED_MB
   vercmp_ge "$ver" "$MIN_MACOS" || fail "$label runs macOS $ver; this build was made and measured on macOS $MIN_MACOS"
   [ $((mem / 1024 / 1024 / 1024)) -ge "$3" ] || fail "$label: at least $3 GB of memory is needed"
   case "$gpu" in *"Apple M5"*) ;; *) fail "$label: an M5-generation GPU (tensor units) is needed; found '$gpu'";; esac
-  if [ "$rdma" != "enabled" ]; then
+  if [ "$SINGLE" -eq 0 ] && [ "$rdma" != "enabled" ]; then
     cat <<EOF
    $label: RDMA over Thunderbolt is not enabled. It can only be switched on from macOS Recovery:
      1. shut down, then hold the power button until "Loading startup options" appears; choose Options;
@@ -156,28 +166,40 @@ links() {
   info "$n link(s), used as one bonded link (measured numbers use four cables)"
 }
 
-say "1. Checking both Macs"
-peer true || fail "cannot ssh to $PEER without a password (set up an ssh key first)"
-check_mac "first Mac" "" "$MIN_RAM0_GB" "$WIRED0_MB"
-check_mac "second Mac" "peer" "$MIN_RAM1_GB" "$WIRED1_MB"
-command -v python3 >/dev/null || fail "python3 not found"
-peer "command -v python3 >/dev/null" || fail "python3 not found on the second Mac"
-if [ "$BUILD" -eq 1 ]; then
-  command -v zig >/dev/null || fail "--build requested, but zig not found: install Zig 0.17.0 (ziglang.org/download)"
-  [ "$(zig version)" = "0.17.0" ] || fail "Zig $(zig version) found; this tree builds with 0.17.0"
-fi
-if pgrep -f "[t]f-ergo-tp" >/dev/null || peer 'pgrep -f "[t]f-ergo-tp" >/dev/null'; then fail "an Ergo run is already going on one of the Macs"; fi
-if [ "$FMT" = "tfq5" ]; then
-  info "Memory (TFQ5 even TP=2): 512 GB Mac wires ~223 GiB and 256 GB Mac ~195 GiB ($EXPERTS/$((256 - EXPERTS)) split). Quit other large apps on both."
+if [ "$SINGLE" -eq 1 ]; then
+  say "1. Checking this 512 GB Mac (single-Mac mode, no RDMA needed)"
+  check_mac "this Mac" "" "$MIN_RAM0_GB" "$WIRED0_MB"
+  command -v python3 >/dev/null || fail "python3 not found"
+  if [ "$BUILD" -eq 1 ]; then
+    command -v zig >/dev/null || fail "--build requested, but zig not found: install Zig 0.17.0 (ziglang.org/download)"
+    [ "$(zig version)" = "0.17.0" ] || fail "Zig $(zig version) found; this tree builds with 0.17.0"
+  fi
+  if pgrep -f "[t]f-ergo-tp" >/dev/null; then fail "an Ergo run is already going on this Mac"; fi
+  info "Memory (single 512 GB Mac, TFQ5): wires ~413 GiB (leaves ~98 GiB free). Quit other large apps first."
 else
-  info "Memory (MXFP4 uneven TP=2): 512 GB Mac wires ~383 GiB and 256 GB Mac ~191 GiB ($EXPERTS/$((256 - EXPERTS)) split). Quit other large apps on both."
+  say "1. Checking both Macs"
+  peer true || fail "cannot ssh to $PEER without a password (set up an ssh key first)"
+  check_mac "first Mac" "" "$MIN_RAM0_GB" "$WIRED0_MB"
+  check_mac "second Mac" "peer" "$MIN_RAM1_GB" "$WIRED1_MB"
+  command -v python3 >/dev/null || fail "python3 not found"
+  peer "command -v python3 >/dev/null" || fail "python3 not found on the second Mac"
+  if [ "$BUILD" -eq 1 ]; then
+    command -v zig >/dev/null || fail "--build requested, but zig not found: install Zig 0.17.0 (ziglang.org/download)"
+    [ "$(zig version)" = "0.17.0" ] || fail "Zig $(zig version) found; this tree builds with 0.17.0"
+  fi
+  if pgrep -f "[t]f-ergo-tp" >/dev/null || peer 'pgrep -f "[t]f-ergo-tp" >/dev/null'; then fail "an Ergo run is already going on one of the Macs"; fi
+  if [ "$FMT" = "tfq5" ]; then
+    info "Memory (TFQ5 even TP=2): 512 GB Mac wires ~223 GiB and 256 GB Mac ~195 GiB ($EXPERTS/$((256 - EXPERTS)) split). Quit other large apps on both."
+  else
+    info "Memory (MXFP4 uneven TP=2): 512 GB Mac wires ~383 GiB and 256 GB Mac ~191 GiB ($EXPERTS/$((256 - EXPERTS)) split). Quit other large apps on both."
+  fi
+
+  links
+  PEER_TB="$(head -1 "$LINKF" | awk '{print $4}')"
+  case "$PEER" in *@*) PEER_TB="${PEER%@*}@$PEER_TB" ;; esac
 fi
 
-links
-PEER_TB="$(head -1 "$LINKF" | awk '{print $4}')"
-case "$PEER" in *@*) PEER_TB="${PEER%@*}@$PEER_TB" ;; esac
-
-say "3. Prebuilt v3.2-tfq-30plus runtime (tensorfold-native + tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib)"
+say "3. Prebuilt v3.3-single-512gb runtime (tensorfold-native + tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib)"
 LIB="$HOME/$LIB_DIR/libmcdma-fabric.dylib"
 BIN="$ROOT/zig-out/bin/tf-ergo-tp"
 NATIVE="$ROOT/zig-out/native/bin/tensorfold-native"
@@ -213,11 +235,13 @@ else
   fi
 fi
 info "first Mac: $BIN + $LIB"
-if ! peer "test -f $LIB_DIR/libmcdma-fabric.dylib"; then
-  run "peer 'mkdir -p $LIB_DIR' && scp -q -o BatchMode=yes '$LIB' '$PEER_TB:$LIB_DIR/libmcdma-fabric.dylib.new' < /dev/null && peer 'mv -f $LIB_DIR/libmcdma-fabric.dylib.new $LIB_DIR/libmcdma-fabric.dylib'"
+if [ "$SINGLE" -eq 0 ]; then
+  if ! peer "test -f $LIB_DIR/libmcdma-fabric.dylib"; then
+    run "peer 'mkdir -p $LIB_DIR' && scp -q -o BatchMode=yes '$LIB' '$PEER_TB:$LIB_DIR/libmcdma-fabric.dylib.new' < /dev/null && peer 'mv -f $LIB_DIR/libmcdma-fabric.dylib.new $LIB_DIR/libmcdma-fabric.dylib'"
+  fi
+  PEER_HOME="$(peer 'echo $HOME')"
+  [ "$PEER_HOME" = "$HOME" ] || fail "the two Macs' home folders differ ($HOME, $PEER_HOME): LIB and DSPARK must sit at the same path on both; edit ergo/pair.conf by hand"
 fi
-PEER_HOME="$(peer 'echo $HOME')"
-[ "$PEER_HOME" = "$HOME" ] || fail "the two Macs' home folders differ ($HOME, $PEER_HOME): LIB and DSPARK must sit at the same path on both; edit ergo/pair.conf by hand"
 
 say "4. The models"
 fetch() {  # fetch REPO DIR NEED_GB
@@ -246,6 +270,61 @@ else
     n=$(ls "$MODEL"/model-*-of-00065.safetensors 2>/dev/null | wc -l | tr -d ' ')
     [ "$n" = 65 ] || fail "$MODEL holds $n of the 65 weight shards"
   fi
+fi
+
+if [ "$SINGLE" -eq 1 ]; then
+  say "5. Writing ergo/single.conf (single 512 GB Mac, TFQ5, chunk=4096, Q$DSPARK_Q DSpark)"
+  if [ "$DRY" -eq 0 ]; then
+    {
+      echo "# written by ergo/oneshot-ergo.sh --single on $(date '+%Y-%m-%d %H:%M')"
+      echo "MODEL=\"$MODEL\""
+      echo "DSPARK=\"$DSPARK\""
+      echo "CHUNK=4096"
+      echo "DSPARK_Q=$DSPARK_Q"
+      echo "GUARD_GB=$GUARD0_GB"
+    } > "$HERE/single.conf"
+    sed 's/^/   /' "$HERE/single.conf"
+  fi
+
+  CHAMP_FLAGS=""
+  if [ "$MODE" = pruned ]; then
+    CHAMP_FLAGS="ERGO_ROUTE_MIN_K=4 ERGO_ROUTE_MAX_K=6 ERGO_ROUTE_TAU=0.60 ERGO_ROUTE_P=0.78"
+  fi
+
+  say "6. Running on single 512 GB Mac: $WHAT (mode=$MODE, chunk=4096, dspark=Q$DSPARK_Q)"
+  [ "$DRY" -eq 1 ] && { info "(dry run: nothing started)"; exit 0; }
+  cd "$ROOT" || exit 1
+  case "$WHAT" in
+    serve)
+      [ "$MODE" = stock ] || fail "the server uses stock routing only"
+      exec bash ergo/serve_single.sh --context 100000
+      ;;
+    none)
+      info "ready! Start the single-Mac OpenAI API server with:  ergo/serve_single.sh --context 100000"
+      info "or run the benchmark pack anytime with:"
+      info "  ergo/run_single.sh champ ERGO_BENCH_PACK=1 ERGO_MAX=256"
+      ;;
+    smoke)
+      PROMPT=p4096.ids bash ergo/run_single.sh smoke ERGO_LAYERS=4 ERGO_CHUNK=4096 \
+        && info "4-layer check passed on single 512 GB Mac (use --run champion for the full 64-layer model)"
+      ;;
+    champion|pack)
+      # shellcheck disable=SC2086
+      bash ergo/run_single.sh champion ERGO_BENCH_PACK=1 ERGO_MAX=256 ERGO_CHUNK=4096 "ERGO_DSPARK=$DSPARK" "ERGO_DSPARK_Q=$DSPARK_Q" $CHAMP_FLAGS
+      ;;
+    prune-sweep)
+      bash ergo/run_single.sh prune_sweep ERGO_PRUNE_SWEEP=1 ERGO_MAX=256 ERGO_CHUNK=4096 "ERGO_DSPARK=$DSPARK" "ERGO_DSPARK_Q=$DSPARK_Q"
+      ;;
+    sweep)
+      # shellcheck disable=SC2086
+      PROMPT=prose_chat.ids bash ergo/run_single.sh sweep ERGO_CTX_SWEEP=1 ERGO_CONTEXT=132000 ERGO_CHUNK=4096 ERGO_SWEEP_DEC=64 "ERGO_DSPARK=$DSPARK" "ERGO_DSPARK_Q=$DSPARK_Q" $CHAMP_FLAGS
+      ;;
+    conc)
+      # shellcheck disable=SC2086
+      bash ergo/run_single.sh conc ERGO_CHUNK=64 ERGO_CONC_BENCH=1 ERGO_CONC_SLOTS=8 ERGO_DSPARK_SLOTS=8 "ERGO_DSPARK=$DSPARK" "ERGO_DSPARK_Q=$DSPARK_Q" $CHAMP_FLAGS
+      ;;
+  esac
+  exit $?
 fi
 
 # Mirror the 6 GB Ergo-dspark drafter to the 256 GB Mac over TB5 so TP=2 sharded DSpark runs across both GPUs!

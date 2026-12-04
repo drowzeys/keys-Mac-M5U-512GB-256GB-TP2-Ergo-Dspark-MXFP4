@@ -147,7 +147,7 @@ pub const Backend = struct {
         const back = try gpa.create(Cmd);
         errdefer gpa.destroy(back);
         self.* = .{ .gpa = gpa, .model = model, .small = small, .big = big, .cache = cache, .last = last, .win = win, .cmd = cmd, .back = back };
-        if (model.weights.head_q8_w != null) {
+        if (model.weights.head_q8_w != null and model.tp.on()) {
             const half = (@as(usize, c.vocab) - c.vocab / 2) * st.window_rows;
             self.peer = try gpa.alloc(u16, half);
             errdefer gpa.free(self.peer);
@@ -489,7 +489,9 @@ pub const Backend = struct {
             const cal0: f64 = if (is_tfq) std.math.clamp(self.cal0_acc / @max(self.cal0_pred, 1e-3), 0.45, 1.20) else 1.0;
             const cal_t: f64 = if (is_tfq) std.math.clamp(self.calt_acc / @max(self.calt_pred, 1e-3), 0.35, 1.35) else 1.0;
             if (is_tfq and self.auto_bayes) {
-                const tfq_tbl = [9]f64{ 48.5, 56.0, 68.5, 82.0, 95.5, 109.0, 122.5, 136.0, 149.5 };
+                const tfq_tbl_2m = [9]f64{ 48.5, 56.0, 68.5, 82.0, 95.5, 109.0, 122.5, 136.0, 149.5 };
+                const tfq_tbl_1m = [9]f64{ 62.3, 87.5, 106.0, 124.5, 143.0, 161.5, 180.0, 198.5, 217.0 };
+                const tfq_tbl = if (self.model.tp.on()) tfq_tbl_2m else tfq_tbl_1m;
                 var best_k: usize = 0;
                 var best_tps: f64 = 1.0 / tfq_tbl[0];
                 var prod: f64 = 1.0;
