@@ -95,6 +95,28 @@ pub const Kernel = enum(usize) {
     pair_shared_rms_spin,
     pair_shared_rms_ev,
     pair_shared_rms_ev_q8,
+    moe_combine_local_gate_norm,
+    q4_mv_bf16,
+    q4_mv_relu2,
+    q4_mv_f32,
+    q4_mv_bf16_r1,
+    q4_mv_bf16_r2,
+    q4_mv_bf16_r3,
+    q4_mv_bf16_r4,
+    q4_mv_bf16_r9,
+    q4_mv_relu2_r1,
+    q4_mv_relu2_r2,
+    q4_mv_relu2_r3,
+    q4_mv_relu2_r4,
+    q4_mv_relu2_r9,
+    q4_mv_f32_r1,
+    q4_mv_f32_r2,
+    q4_mv_f32_r3,
+    q4_mv_f32_r4,
+    q4_mv_f32_r9,
+    q4_mma_bf16,
+    q4_mma_relu2,
+    q4_mma_f32,
 };
 
 const kernel_names = [_][:0]const u8{
@@ -184,6 +206,28 @@ const kernel_names = [_][:0]const u8{
     "ergo_pair_shared_rms_spin",
     "ergo_pair_shared_rms_ev",
     "ergo_pair_shared_rms_ev_q8",
+    "ergo_moe_combine_local_gate_norm",
+    "ergo_q4_mv_bf16",
+    "ergo_q4_mv_relu2",
+    "ergo_q4_mv_f32",
+    "ergo_q4_mv_bf16_r1",
+    "ergo_q4_mv_bf16_r2",
+    "ergo_q4_mv_bf16_r3",
+    "ergo_q4_mv_bf16_r4",
+    "ergo_q4_mv_bf16_r9",
+    "ergo_q4_mv_relu2_r1",
+    "ergo_q4_mv_relu2_r2",
+    "ergo_q4_mv_relu2_r3",
+    "ergo_q4_mv_relu2_r4",
+    "ergo_q4_mv_relu2_r9",
+    "ergo_q4_mv_f32_r1",
+    "ergo_q4_mv_f32_r2",
+    "ergo_q4_mv_f32_r3",
+    "ergo_q4_mv_f32_r4",
+    "ergo_q4_mv_f32_r9",
+    "ergo_q4_mma_bf16",
+    "ergo_q4_mma_relu2",
+    "ergo_q4_mma_f32",
 };
 
 pub const LoadOptions = struct {
@@ -230,6 +274,13 @@ pub const Model = struct {
     q8_nax_bf16: mtl.Pipeline,
     q8_nax_relu2: mtl.Pipeline,
     q8_nax_f32: mtl.Pipeline,
+    q4_nax_bf16: mtl.Pipeline,
+    q4_nax_relu2: mtl.Pipeline,
+    q4_nax_f32: mtl.Pipeline,
+    q4_nax_r16_bf16: mtl.Pipeline,
+    q4_nax_r16_relu2: mtl.Pipeline,
+    q4_nax_r16_f32: mtl.Pipeline,
+    q8_nax_r16_f32: mtl.Pipeline,
     attn: [2][2]mtl.Pipeline, // [query rows % 64 == 0][keys % 32 == 0]
     vattn: mtl.Pipeline,
     ring_vattn: mtl.Pipeline,
@@ -306,6 +357,13 @@ pub const Model = struct {
         const q8_nax_bf16 = try mtl.Pipeline.init(device, gm_lib, "ergo_q8_nax_bf16", false);
         const q8_nax_relu2 = try mtl.Pipeline.init(device, gm_lib, "ergo_q8_nax_relu2", false);
         const q8_nax_f32 = try mtl.Pipeline.init(device, gm_lib, "ergo_q8_nax_f32", false);
+        const q4_nax_bf16 = try mtl.Pipeline.init(device, gm_lib, "ergo_q4_nax_bf16", false);
+        const q4_nax_relu2 = try mtl.Pipeline.init(device, gm_lib, "ergo_q4_nax_relu2", false);
+        const q4_nax_f32 = try mtl.Pipeline.init(device, gm_lib, "ergo_q4_nax_f32", false);
+        const q4_nax_r16_bf16 = try mtl.Pipeline.init(device, gm_lib, "ergo_q4_nax_r16_bf16", false);
+        const q4_nax_r16_relu2 = try mtl.Pipeline.init(device, gm_lib, "ergo_q4_nax_r16_relu2", false);
+        const q4_nax_r16_f32 = try mtl.Pipeline.init(device, gm_lib, "ergo_q4_nax_r16_f32", false);
+        const q8_nax_r16_f32 = try mtl.Pipeline.init(device, gm_lib, "ergo_q8_nax_r16_f32", false);
         const at_src = try frags.source(device, gpa, ks.ergo_attn);
         defer gpa.free(at_src);
         const at_lib = try mtl.Library.fromSource(device, at_src, mtl.CompileOptions.mlx());
@@ -365,6 +423,13 @@ pub const Model = struct {
             .q8_nax_bf16 = q8_nax_bf16,
             .q8_nax_relu2 = q8_nax_relu2,
             .q8_nax_f32 = q8_nax_f32,
+            .q4_nax_bf16 = q4_nax_bf16,
+            .q4_nax_relu2 = q4_nax_relu2,
+            .q4_nax_f32 = q4_nax_f32,
+            .q4_nax_r16_bf16 = q4_nax_r16_bf16,
+            .q4_nax_r16_relu2 = q4_nax_r16_relu2,
+            .q4_nax_r16_f32 = q4_nax_r16_f32,
+            .q8_nax_r16_f32 = q8_nax_r16_f32,
             .attn = attn,
             .vattn = vattn,
             .ring_vattn = ring_vattn,

@@ -90,9 +90,60 @@ pub fn dispatchBf16Proj(m: *const Model, e: mtl.ComputeEncoder, x: mtl.Buffer, x
 }
 
 
-fn dispatchProjMaybeQ8(m: *const Model, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, w: mtl.Buffer, s_off: usize, y: mtl.Buffer, y_off: usize, rows: usize, n: usize, k: usize, mode: enum { bf16, relu2, f32 }) void {
+fn dispatchProjMaybeQ8(m: *const Model, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, w: mtl.Buffer, s_off: usize, is_q4: bool, y: mtl.Buffer, y_off: usize, rows: usize, n: usize, k: usize, mode: enum { bf16, relu2, f32 }) void {
     if (s_off > 0) {
         const qa = extern struct { rows: u32, n: u32, k: u32, pad: u32 }{ .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k), .pad = 0 };
+        if (is_q4) {
+            const q4_nax_min: usize = if (platform.c.getenv("ERGO_Q4_NAX_MIN")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 17) else 17;
+            if (rows >= q4_nax_min and m.new_mm and platform.c.getenv("ERGO_NO_Q4_NAX") == null) {
+                if (rows <= 16) {
+                    const p = switch (mode) { .bf16 => m.q4_nax_r16_bf16, .relu2 => m.q4_nax_r16_relu2, .f32 => m.q4_nax_r16_f32 };
+                    e.setPipeline(p);
+                    e.setBuffer(x, x_off, 0);
+                    e.setBuffer(w, 0, 1);
+                    e.setBuffer(w, s_off, 2);
+                    e.setBuffer(y, y_off, 3);
+                    e.setValue(qa, 4);
+                    e.dispatchGroups(mtl.Size.of((n + 127) / 128, 1, 1), mtl.Size.of(128, 1, 1));
+                } else {
+                    const p = switch (mode) { .bf16 => m.q4_nax_bf16, .relu2 => m.q4_nax_relu2, .f32 => m.q4_nax_f32 };
+                    e.setPipeline(p);
+                    e.setBuffer(x, x_off, 0);
+                    e.setBuffer(w, 0, 1);
+                    e.setBuffer(w, s_off, 2);
+                    e.setBuffer(y, y_off, 3);
+                    e.setValue(qa, 4);
+                    e.dispatchGroups(mtl.Size.of((n + 63) / 64, (rows + 63) / 64, 1), mtl.Size.of(128, 1, 1));
+                }
+            } else if (rows > 16) {
+                const pk: K = switch (mode) { .bf16 => .q4_mma_bf16, .relu2 => .q4_mma_relu2, .f32 => .q4_mma_f32 };
+                e.setPipeline(m.pipe(pk));
+                e.setBuffer(x, x_off, 0);
+                e.setBuffer(w, 0, 1);
+                e.setBuffer(w, s_off, 2);
+                e.setBuffer(y, y_off, 3);
+                e.setValue(qa, 4);
+                e.dispatchGroups(mtl.Size.of((n + 63) / 64, (rows + 31) / 32, 1), mtl.Size.of(128, 1, 1));
+            } else {
+                const pk: K = if (rows > 9)
+                    switch (mode) { .bf16 => .q4_mv_bf16, .relu2 => .q4_mv_relu2, .f32 => .q4_mv_f32 }
+                else switch (mode) {
+                    .bf16 => if (rows == 1) .q4_mv_bf16_r1 else if (rows == 2) .q4_mv_bf16_r2 else if (rows == 3) .q4_mv_bf16_r3 else if (rows == 4) .q4_mv_bf16_r4 else .q4_mv_bf16_r9,
+                    .relu2 => if (rows == 1) .q4_mv_relu2_r1 else if (rows == 2) .q4_mv_relu2_r2 else if (rows == 3) .q4_mv_relu2_r3 else if (rows == 4) .q4_mv_relu2_r4 else .q4_mv_relu2_r9,
+                    .f32 => if (rows == 1) .q4_mv_f32_r1 else if (rows == 2) .q4_mv_f32_r2 else if (rows == 3) .q4_mv_f32_r3 else if (rows == 4) .q4_mv_f32_r4 else .q4_mv_f32_r9,
+                };
+                e.setPipeline(m.pipe(pk));
+                e.setBuffer(x, x_off, 0);
+                e.setBuffer(w, 0, 1);
+                e.setBuffer(w, s_off, 2);
+                e.setBuffer(y, y_off, 3);
+                e.setValue(qa, 4);
+                const q4_sg: usize = if (platform.c.getenv("ERGO_Q4_SG")) |v| @min(@as(usize, 8), @max(@as(usize, 1), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4)) else 4;
+                const rows_per_tg = q4_sg * 2;
+                e.dispatchGroups(mtl.Size.of((n + rows_per_tg - 1) / rows_per_tg, 1, 1), mtl.Size.of(q4_sg * 32, 1, 1));
+            }
+            return;
+        }
         const q8_nax_min: usize = if (platform.c.getenv("ERGO_Q8_NAX_MIN")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 17) else 17;
         if (rows >= q8_nax_min and m.new_mm and platform.c.getenv("ERGO_NO_Q8_NAX") == null) {
             const p = switch (mode) { .bf16 => m.q8_nax_bf16, .relu2 => m.q8_nax_relu2, .f32 => m.q8_nax_f32 };
@@ -350,7 +401,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
         const lk = &cache.layers[li];
 
         // 2a. wqkv projection
-        dispatchProjMaybeQ8(m, e, s.x, 0, L.wqkv, L.wqkv_s_off, s.qkv, 0, n, qkv_w, h, .bf16);
+        dispatchProjMaybeQ8(m, e, s.x, 0, L.wqkv, L.wqkv_s_off, L.wqkv_q4, s.qkv, 0, n, qkv_w, h, .bf16);
         e.barrier();
 
         prof.mark(m, &cb, &e, 0);
@@ -514,7 +565,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                 const rn = @min(n - roff, rd_step);
                 const slot = (try pair.gpuBegin(rn * row_rd_bytes, want_spin)) orelse return error.ErgoTpNeedsGpu;
                 if (tp_mode == 2) {
-                    dispatchProjMaybeQ8(m, e, s.attn_o, roff * ql * hd * 2, L.wo, L.wo_s_off, s.branch, 0, rn, h, ql * hd, .bf16);
+                    dispatchProjMaybeQ8(m, e, s.attn_o, roff * ql * hd * 2, L.wo, L.wo_s_off, L.wo_q4, s.branch, 0, rn, h, ql * hd, .bf16);
                     e.barrier();
                     e.setPipeline(m.pipe(.bf16_to_q8_row));
                     e.setBuffer(s.branch, 0, 0);
@@ -522,14 +573,14 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                     e.setValue(Q8PackArgs{ .rows = @intCast(rn), .width = c.hidden, .row_bytes = @intCast(q8_row_bytes) }, 2);
                     e.dispatchGroups(mtl.Size.of(rn, 1, 1), mtl.Size.of(1024, 1, 1));
                 } else {
-                    dispatchProjMaybeQ8(m, e, s.attn_o, roff * ql * hd * 2, L.wo, L.wo_s_off, slot.wbuf, slot.send_off, rn, h, ql * hd, if (tp_mode == 1) .bf16 else .f32);
+                    dispatchProjMaybeQ8(m, e, s.attn_o, roff * ql * hd * 2, L.wo, L.wo_s_off, L.wo_q4, slot.wbuf, slot.send_off, rn, h, ql * hd, if (tp_mode == 1) .bf16 else .f32);
                 }
                 e.barrier();
                 dispatchPairGateNorm(m, &cb, &e, slot, L.post_attn_norm, L.attn_gates, s.resid, L.ffn_norm, s.x, roff, rn, 1, tp_mode, want_spin);
                 roff += rn;
             }
         } else {
-            dispatchProjMaybeQ8(m, e, s.attn_o, 0, L.wo, L.wo_s_off, s.branch, 0, n, h, ql * hd, .f32);
+            dispatchProjMaybeQ8(m, e, s.attn_o, 0, L.wo, L.wo_s_off, L.wo_q4, s.branch, 0, n, h, ql * hd, .f32);
             e.barrier();
             e.setPipeline(m.pipe(.local_gate_norm));
             e.setBuffer(s.branch, 0, 0);
@@ -552,7 +603,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
         switch (L.ffn) {
             .dense => |d| {
                 const dl: usize = tp.localDense();
-                dispatchBf16Proj(m, e, s.x, 0, d.up, s.dense_act, 0, n, dl, h, .relu2);
+                dispatchProjMaybeQ8(m, e, s.x, 0, d.up, d.up_s_off, d.is_q4, s.dense_act, 0, n, dl, h, .relu2);
                 e.barrier();
                 if (tp.on()) {
                     if (!want_spin and n > 1024) { e.end(); cb.commit(); cb.wait(); cb = m.queue.commandBuffer(); e = cb.compute(.serial); }
@@ -563,7 +614,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                         const rn = @min(n - roff, rd_step);
                         const slot = (try pair.gpuBegin(rn * row_rd_bytes, want_spin)) orelse return error.ErgoTpNeedsGpu;
                         if (tp_mode == 2) {
-                            dispatchBf16Proj(m, e, s.dense_act, roff * dl * 2, d.down, s.branch, 0, rn, h, dl, .bf16);
+                            dispatchProjMaybeQ8(m, e, s.dense_act, roff * dl * 2, d.down, d.down_s_off, d.is_q4, s.branch, 0, rn, h, dl, .bf16);
                             e.barrier();
                             e.setPipeline(m.pipe(.bf16_to_q8_row));
                             e.setBuffer(s.branch, 0, 0);
@@ -571,14 +622,14 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                             e.setValue(Q8PackArgs{ .rows = @intCast(rn), .width = c.hidden, .row_bytes = @intCast(q8_row_bytes) }, 2);
                             e.dispatchGroups(mtl.Size.of(rn, 1, 1), mtl.Size.of(1024, 1, 1));
                         } else {
-                            dispatchBf16Proj(m, e, s.dense_act, roff * dl * 2, d.down, slot.wbuf, slot.send_off, rn, h, dl, if (tp_mode == 1) .bf16 else .f32);
+                            dispatchProjMaybeQ8(m, e, s.dense_act, roff * dl * 2, d.down, d.down_s_off, d.is_q4, slot.wbuf, slot.send_off, rn, h, dl, if (tp_mode == 1) .bf16 else .f32);
                         }
                         e.barrier();
                         dispatchPairGateNorm(m, &cb, &e, slot, L.post_ffn_norm, L.ffn_gates, s.resid, next_w_buf, s.x, roff, rn, has_next, tp_mode, want_spin);
                         roff += rn;
                     }
                 } else {
-                    dispatchBf16Proj(m, e, s.dense_act, 0, d.down, s.branch, 0, n, h, dl, .f32);
+                    dispatchProjMaybeQ8(m, e, s.dense_act, 0, d.down, d.down_s_off, d.is_q4, s.branch, 0, n, h, dl, .f32);
                     e.barrier();
                     e.setPipeline(m.pipe(.local_gate_norm));
                     e.setBuffer(s.branch, 0, 0);
@@ -929,13 +980,13 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                 // Shared expert (sharded 50/50 across both Macs when tp.shared_tp == true, else owned by 1 rank)
                 if (moe.shared) |sh| {
                     const sl: usize = tp.localShared();
-                    dispatchProjMaybeQ8(m, e, s.x, 0, sh.up, sh.up_s_off, s.dense_act, 0, n, sl, h, .relu2);
+                    dispatchProjMaybeQ8(m, e, s.x, 0, sh.up, sh.up_s_off, sh.is_q4, s.dense_act, 0, n, sl, h, .relu2);
                     e.barrier();
                     if (tp.shared_tp and tp.on()) {
                         const pair = m.pair.?;
                         if (want_spin) {
                             const slot = (try pair.gpuBegin(n * h * 2, true)) orelse return error.ErgoTpNeedsGpu;
-                            dispatchProjMaybeQ8(m, e, s.dense_act, 0, sh.down, sh.down_s_off, slot.wbuf, slot.send_off, n, h, sl, .bf16);
+                            dispatchProjMaybeQ8(m, e, s.dense_act, 0, sh.down, sh.down_s_off, sh.is_q4, slot.wbuf, slot.send_off, n, h, sl, .bf16);
                             e.barrier();
                             const ga = GateArgs{ .rows = @intCast(n), .width = c.hidden, .x = @truncate(slot.x), .has_next = 0, .eps = c.eps };
                             e.setPipeline(m.pipe(.pair_shared_rms_spin));
@@ -958,7 +1009,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                                 const rn = @min(n - roff, sh_step);
                                 const slot = (try pair.gpuBegin(rn * sh_row_b, false)) orelse return error.ErgoTpNeedsGpu;
                                 if (use_q8_sh) {
-                                    dispatchProjMaybeQ8(m, e, s.dense_act, roff * sl * 2, sh.down, sh.down_s_off, s.branch, 0, rn, h, sl, .bf16);
+                                    dispatchProjMaybeQ8(m, e, s.dense_act, roff * sl * 2, sh.down, sh.down_s_off, sh.is_q4, s.branch, 0, rn, h, sl, .bf16);
                                     e.barrier();
                                     e.setPipeline(m.pipe(.bf16_to_q8_row));
                                     e.setBuffer(s.branch, 0, 0);
@@ -966,7 +1017,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                                     e.setValue(Q8PackArgs{ .rows = @intCast(rn), .width = c.hidden, .row_bytes = @intCast(q8_row_bytes) }, 2);
                                     e.dispatchGroups(mtl.Size.of(rn, 1, 1), mtl.Size.of(1024, 1, 1));
                                 } else {
-                                    dispatchProjMaybeQ8(m, e, s.dense_act, roff * sl * 2, sh.down, sh.down_s_off, slot.wbuf, slot.send_off, rn, h, sl, .bf16);
+                                    dispatchProjMaybeQ8(m, e, s.dense_act, roff * sl * 2, sh.down, sh.down_s_off, sh.is_q4, slot.wbuf, slot.send_off, rn, h, sl, .bf16);
                                 }
                                 e.barrier();
                                 e.end();
@@ -996,7 +1047,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                             }
                         }
                     } else {
-                        dispatchProjMaybeQ8(m, e, s.dense_act, 0, sh.down, sh.down_s_off, s.shared_out, 0, n, h, sl, .bf16);
+                        dispatchProjMaybeQ8(m, e, s.dense_act, 0, sh.down, sh.down_s_off, sh.is_q4, s.shared_out, 0, n, h, sl, .bf16);
                         e.barrier();
                         e.setPipeline(m.pipe(.shared_rms));
                         e.setBuffer(s.shared_out, 0, 0);
@@ -1044,26 +1095,43 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                         roff += rn;
                     }
                 } else {
-                    e.setPipeline(m.pipe(.moe_partial_f32));
-                    e.setBuffer(s.branch, 0, 0);
-                    e.setBuffer(s.xp_out, 0, 1);
-                    e.setBuffer(s.where, 0, 2);
-                    e.setBuffer(s.tw, 0, 3);
-                    e.setBuffer(s.shared_out, 0, 4);
-                    e.setValue(ca, 5);
-                    e.dispatchThreads(mtl.Size.of(h, n, 1), mtl.Size.of(256, 1, 1));
-                    e.barrier();
+                    if (c.hidden <= 8192 and platform.c.getenv("ERGO_NO_FUSE_COMBINE") == null) {
+                        const CombineGateArgs = extern struct { rows: u32, width: u32, topk: u32, has_shared: u32, has_next: u32, pad0: u32 = 0, eps: f32, pad1: f32 = 0 };
+                        e.setPipeline(m.pipe(.moe_combine_local_gate_norm));
+                        e.setBuffer(s.xp_out, 0, 0);
+                        e.setBuffer(s.where, 0, 1);
+                        e.setBuffer(s.tw, 0, 2);
+                        e.setBuffer(s.shared_out, 0, 3);
+                        e.setBuffer(L.post_ffn_norm, 0, 4);
+                        e.setBuffer(L.ffn_gates, 0, 5);
+                        e.setBuffer(s.resid, 0, 6);
+                        e.setBuffer(next_w_buf, 0, 7);
+                        e.setBuffer(s.x, 0, 8);
+                        e.setValue(CombineGateArgs{ .rows = @intCast(n), .width = c.hidden, .topk = c.topk, .has_shared = ca.has_shared, .has_next = has_next, .eps = c.eps }, 9);
+                        e.dispatchGroups(mtl.Size.of(n, 1, 1), mtl.Size.of(1024, 1, 1));
+                        e.barrier();
+                    } else {
+                        e.setPipeline(m.pipe(.moe_partial_f32));
+                        e.setBuffer(s.branch, 0, 0);
+                        e.setBuffer(s.xp_out, 0, 1);
+                        e.setBuffer(s.where, 0, 2);
+                        e.setBuffer(s.tw, 0, 3);
+                        e.setBuffer(s.shared_out, 0, 4);
+                        e.setValue(ca, 5);
+                        e.dispatchThreads(mtl.Size.of(h, n, 1), mtl.Size.of(256, 1, 1));
+                        e.barrier();
 
-                    e.setPipeline(m.pipe(.local_gate_norm));
-                    e.setBuffer(s.branch, 0, 0);
-                    e.setBuffer(L.post_ffn_norm, 0, 1);
-                    e.setBuffer(L.ffn_gates, 0, 2);
-                    e.setBuffer(s.resid, 0, 3);
-                    e.setBuffer(next_w_buf, 0, 4);
-                    e.setBuffer(s.x, 0, 5);
-                    e.setValue(GateArgs{ .rows = @intCast(n), .width = c.hidden, .x = 0, .has_next = has_next, .eps = c.eps }, 6);
-                    e.dispatchGroups(mtl.Size.of(n, 1, 1), mtl.Size.of(1024, 1, 1));
-                    e.barrier();
+                        e.setPipeline(m.pipe(.local_gate_norm));
+                        e.setBuffer(s.branch, 0, 0);
+                        e.setBuffer(L.post_ffn_norm, 0, 1);
+                        e.setBuffer(L.ffn_gates, 0, 2);
+                        e.setBuffer(s.resid, 0, 3);
+                        e.setBuffer(next_w_buf, 0, 4);
+                        e.setBuffer(s.x, 0, 5);
+                        e.setValue(GateArgs{ .rows = @intCast(n), .width = c.hidden, .x = 0, .has_next = has_next, .eps = c.eps }, 6);
+                        e.dispatchGroups(mtl.Size.of(n, 1, 1), mtl.Size.of(1024, 1, 1));
+                        e.barrier();
+                    }
                 }
             },
         }

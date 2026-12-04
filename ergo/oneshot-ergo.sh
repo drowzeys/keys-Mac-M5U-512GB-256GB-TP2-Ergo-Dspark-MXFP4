@@ -45,8 +45,8 @@ MIN_MACOS="27.2.1"; MIN_RAM0_GB=500; MIN_RAM1_GB=250; WIRED0_MB=500000; WIRED1_M
 GUARD0_GB=45; GUARD1_GB=42; SHARD_PORT=7496
 
 # Prebuilt macOS ARM64 bundle v3.2-tfq-30plus (tensorfold-native + tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib; SHA-256 pinned)
-BUNDLE_URL="https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/download/v3.3-single-512gb/ergo-tfq-even-macos-arm64-v3.3.tar.gz"
-BUNDLE_SHA256="2f964724440111e537e54e4a6ce9a4737dcdf28dda59f411db4071d8a9e7ff67"
+BUNDLE_URL="https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/download/v3.4-single-512gb-fast/ergo-tfq-even-macos-arm64-v3.4.tar.gz"
+BUNDLE_SHA256="186420aa0c5b880d85446eb07599bdcaae8dd1e86b8b8d3b630e790cb9caf085"
 LIB_DIR=".local/opt/ergo-pair"   # under each Mac's home folder
 
 SINGLE=0; PEER=""; MODEL=""; FMT="tfq5"; DSPARK=""; MODELS="$HOME/models"; WHAT=champion; MODE=stock; EXPERTS=""; DSPARK_Q=4; BUILD=0; DRY=0
@@ -199,7 +199,7 @@ else
   case "$PEER" in *@*) PEER_TB="${PEER%@*}@$PEER_TB" ;; esac
 fi
 
-say "3. Prebuilt v3.3-single-512gb runtime (tensorfold-native + tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib)"
+say "3. Prebuilt v3.4-single-512gb-fast runtime (tensorfold-native + tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib)"
 LIB="$HOME/$LIB_DIR/libmcdma-fabric.dylib"
 BIN="$ROOT/zig-out/bin/tf-ergo-tp"
 NATIVE="$ROOT/zig-out/native/bin/tensorfold-native"

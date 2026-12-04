@@ -2449,3 +2449,319 @@ kernel void ergo_pair_shared_rms_ev_q8(const device uchar* mine [[buffer(0)]],
     dst[i] = bfloat(svals[j] * rs * scale[i]);
   }
 }
+
+// --- 19. Fused Single-Mac MoE Combine + Post-FFN RMSNorm + Residual Gate + Next Pre-Norm (0 branch round-trip, -63 barriers!) ---
+struct CombineGateArgs { uint rows, width, topk, has_shared, has_next, pad0; float eps, pad1; };
+
+kernel void ergo_moe_combine_local_gate_norm(const device bfloat* xout [[buffer(0)]],
+                                             const device uint* where [[buffer(1)]],
+                                             const device float* tw [[buffer(2)]],
+                                             const device bfloat* shared [[buffer(3)]],
+                                             const device float* post_w [[buffer(4)]],
+                                             const device float* gates [[buffer(5)]],
+                                             device float* resid [[buffer(6)]],
+                                             const device float* next_w [[buffer(7)]],
+                                             device bfloat* next_x [[buffer(8)]],
+                                             constant CombineGateArgs& a [[buffer(9)]],
+                                             uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[32];
+  threadgroup uint s_pos[8];
+  threadgroup float s_tw[8];
+  if (t < a.topk) {
+    s_pos[t] = where[ulong(r) * a.topk + t];
+    s_tw[t] = tw[ulong(r) * a.topk + t];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float bv[8];
+  float sq1 = 0.0f;
+  const ulong r_off = ulong(r) * a.width;
+  for (uint j = 0u; j < 8u; ++j) {
+    const uint i = j * 1024u + t;
+    if (i < a.width) {
+      float acc = 0.0f;
+      for (uint k = 0u; k < a.topk; ++k) {
+        const uint pos = s_pos[k];
+        if (pos != ERGO_NOWHERE) acc = fma(s_tw[k], float(xout[ulong(pos) * a.width + i]), acc);
+      }
+      if (a.has_shared != 0u) acc += float(shared[r_off + i]);
+      bv[j] = acc;
+      sq1 = fma(acc, acc, sq1);
+    }
+  }
+  const float rs1 = precise::rsqrt(ergo_tg_sum1024(sq1, part, sg, lane) / float(a.width) + a.eps);
+
+  device float* hr = resid + r_off;
+  const device float* bg = gates;
+  const device float* rg = gates + a.width;
+  float hv[8];
+  float sq2 = 0.0f;
+  for (uint j = 0u; j < 8u; ++j) {
+    const uint i = j * 1024u + t;
+    if (i < a.width) {
+      const float bn = bv[j] * rs1 * post_w[i];
+      const float hval = fma(bg[i], bn, rg[i] * hr[i]);
+      hr[i] = hval;
+      hv[j] = hval;
+      sq2 = fma(hval, hval, sq2);
+    }
+  }
+  if (a.has_next != 0u) {
+    const float rs2 = precise::rsqrt(ergo_tg_sum1024(sq2, part, sg, lane) / float(a.width) + a.eps);
+    device bfloat* yr = next_x + r_off;
+    for (uint j = 0u; j < 8u; ++j) {
+      const uint i = j * 1024u + t;
+      if (i < a.width) yr[i] = bfloat(hv[j] * rs2 * next_w[i]);
+    }
+  }
+}
+
+inline float ergo_xtree16(float v) {
+  v += simd_shuffle_xor(v, 8);
+  v += simd_shuffle_xor(v, 4);
+  v += simd_shuffle_xor(v, 2);
+  v += simd_shuffle_xor(v, 1);
+  return v;
+}
+
+// --- 20. Coalesced 1.2 TB/s Q4_0 Dense GEMV + MMA (4.5 bpw group-32, 16 lanes/row = 2 rows/sg, 256B coalesced uint4 loads, 100% bit-identical!) ---
+template <uint MODE, uint R, bool EXACT>
+inline void ergo_q4_mv_fixed(const device bfloat* X, const device uchar* Wp, const device half* Ws,
+                             device void* Yraw, constant Q8HeadArgs& a, uint tg_x, uint sg, uint nsg, uint lane) {
+  const uint n = (tg_x * nsg + sg) * 2u + (lane >> 4);
+  const uint c = lane & 15u;
+  if (n >= a.n) return;
+  const uint groups = a.k >> 5;
+  const device uint4* w16 = (const device uint4*)(Wp + ulong(n) * (a.k >> 1));
+  const device half* ws = Ws + ulong(n) * groups;
+  float acc[R];
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < R; ++r) acc[r] = 0.0f;
+  for (uint g = c; g < groups; g += 16u) {
+    const uint4 q = w16[g];
+    const float sc = float(ws[g]);
+    const ulong x_off = ulong(g) << 5;
+    {
+      const float4 w0 = float4(float(q.x & 15u), float((q.x >> 4) & 15u), float((q.x >> 8) & 15u), float((q.x >> 12) & 15u)) - 8.0f;
+      const float4 w1 = float4(float((q.x >> 16) & 15u), float((q.x >> 20) & 15u), float((q.x >> 24) & 15u), float((q.x >> 28) & 15u)) - 8.0f;
+      const float4 w2 = float4(float(q.y & 15u), float((q.y >> 4) & 15u), float((q.y >> 8) & 15u), float((q.y >> 12) & 15u)) - 8.0f;
+      const float4 w3 = float4(float((q.y >> 16) & 15u), float((q.y >> 20) & 15u), float((q.y >> 24) & 15u), float((q.y >> 28) & 15u)) - 8.0f;
+      #pragma clang loop unroll(full)
+      for (uint r = 0u; r < R; ++r) {
+        if (EXACT || r < a.rows) {
+          const device bfloat4* x4 = (const device bfloat4*)(X + ulong(r) * a.k + x_off);
+          float p = dot(float4(x4[0]), w0) + dot(float4(x4[1]), w1)
+                  + dot(float4(x4[2]), w2) + dot(float4(x4[3]), w3);
+          acc[r] = fma(p, sc, acc[r]);
+        }
+      }
+    }
+    {
+      const float4 w4 = float4(float(q.z & 15u), float((q.z >> 4) & 15u), float((q.z >> 8) & 15u), float((q.z >> 12) & 15u)) - 8.0f;
+      const float4 w5 = float4(float((q.z >> 16) & 15u), float((q.z >> 20) & 15u), float((q.z >> 24) & 15u), float((q.z >> 28) & 15u)) - 8.0f;
+      const float4 w6 = float4(float(q.w & 15u), float((q.w >> 4) & 15u), float((q.w >> 8) & 15u), float((q.w >> 12) & 15u)) - 8.0f;
+      const float4 w7 = float4(float((q.w >> 16) & 15u), float((q.w >> 20) & 15u), float((q.w >> 24) & 15u), float((q.w >> 28) & 15u)) - 8.0f;
+      #pragma clang loop unroll(full)
+      for (uint r = 0u; r < R; ++r) {
+        if (EXACT || r < a.rows) {
+          const device bfloat4* x4 = (const device bfloat4*)(X + ulong(r) * a.k + x_off + 16u);
+          float p = dot(float4(x4[0]), w4) + dot(float4(x4[1]), w5)
+                  + dot(float4(x4[2]), w6) + dot(float4(x4[3]), w7);
+          acc[r] = fma(p, sc, acc[r]);
+        }
+      }
+    }
+  }
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < R; ++r) {
+    if (EXACT || r < a.rows) {
+      const float s = ergo_xtree16(acc[r]);
+      if (c == 0u) {
+        const ulong at = ulong(r) * a.n + n;
+        if (MODE == 0u) ((device bfloat*)Yraw)[at] = bfloat(s);
+        else if (MODE == 1u) { const float v = max(float(bfloat(s)), 0.0f); ((device bfloat*)Yraw)[at] = bfloat(v * v); }
+        else ((device float*)Yraw)[at] = s;
+      }
+    }
+  }
+}
+
+#define DEF_Q4_MV(NAME, MODE, R, EXACT) \
+kernel void NAME(const device bfloat* X [[buffer(0)]], const device uchar* Wp [[buffer(1)]], \
+                 const device half* Ws [[buffer(2)]], device void* Y [[buffer(3)]], \
+                 constant Q8HeadArgs& a [[buffer(4)]], uint tg_x [[threadgroup_position_in_grid]], \
+                 uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]]) { \
+  ergo_q4_mv_fixed<MODE, R, EXACT>(X, Wp, Ws, Y, a, tg_x, sg, nsg, lane); \
+}
+
+DEF_Q4_MV(ergo_q4_mv_bf16_r1, 0u, 1u, true)
+DEF_Q4_MV(ergo_q4_mv_bf16_r2, 0u, 2u, true)
+DEF_Q4_MV(ergo_q4_mv_bf16_r3, 0u, 3u, true)
+DEF_Q4_MV(ergo_q4_mv_bf16_r4, 0u, 4u, true)
+DEF_Q4_MV(ergo_q4_mv_bf16_r9, 0u, 9u, false)
+DEF_Q4_MV(ergo_q4_mv_relu2_r1, 1u, 1u, true)
+DEF_Q4_MV(ergo_q4_mv_relu2_r2, 1u, 2u, true)
+DEF_Q4_MV(ergo_q4_mv_relu2_r3, 1u, 3u, true)
+DEF_Q4_MV(ergo_q4_mv_relu2_r4, 1u, 4u, true)
+DEF_Q4_MV(ergo_q4_mv_relu2_r9, 1u, 9u, false)
+DEF_Q4_MV(ergo_q4_mv_f32_r1, 2u, 1u, true)
+DEF_Q4_MV(ergo_q4_mv_f32_r2, 2u, 2u, true)
+DEF_Q4_MV(ergo_q4_mv_f32_r3, 2u, 3u, true)
+DEF_Q4_MV(ergo_q4_mv_f32_r4, 2u, 4u, true)
+DEF_Q4_MV(ergo_q4_mv_f32_r9, 2u, 9u, false)
+
+template <uint MODE>
+inline void ergo_q4_mv_gen(const device bfloat* X, const device uchar* Wp, const device half* Ws,
+                           device void* Yraw, constant Q8HeadArgs& a, uint tg_x, uint sg, uint nsg, uint lane) {
+  const uint n = (tg_x * nsg + sg) * 2u + (lane >> 4);
+  const uint c = lane & 15u;
+  if (n >= a.n) return;
+  const uint groups = a.k >> 5;
+  const device uint4* w16 = (const device uint4*)(Wp + ulong(n) * (a.k >> 1));
+  const device half* ws = Ws + ulong(n) * groups;
+  for (uint r0 = 0u; r0 < a.rows; r0 += 8u) {
+    const uint nr = min(8u, a.rows - r0);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint g = c; g < groups; g += 16u) {
+      const uint4 q = w16[g];
+      const float sc = float(ws[g]);
+      const float4 w0 = float4(float(q.x & 15u), float((q.x >> 4) & 15u), float((q.x >> 8) & 15u), float((q.x >> 12) & 15u)) - 8.0f;
+      const float4 w1 = float4(float((q.x >> 16) & 15u), float((q.x >> 20) & 15u), float((q.x >> 24) & 15u), float((q.x >> 28) & 15u)) - 8.0f;
+      const float4 w2 = float4(float(q.y & 15u), float((q.y >> 4) & 15u), float((q.y >> 8) & 15u), float((q.y >> 12) & 15u)) - 8.0f;
+      const float4 w3 = float4(float((q.y >> 16) & 15u), float((q.y >> 20) & 15u), float((q.y >> 24) & 15u), float((q.y >> 28) & 15u)) - 8.0f;
+      const float4 w4 = float4(float(q.z & 15u), float((q.z >> 4) & 15u), float((q.z >> 8) & 15u), float((q.z >> 12) & 15u)) - 8.0f;
+      const float4 w5 = float4(float((q.z >> 16) & 15u), float((q.z >> 20) & 15u), float((q.z >> 24) & 15u), float((q.z >> 28) & 15u)) - 8.0f;
+      const float4 w6 = float4(float(q.w & 15u), float((q.w >> 4) & 15u), float((q.w >> 8) & 15u), float((q.w >> 12) & 15u)) - 8.0f;
+      const float4 w7 = float4(float((q.w >> 16) & 15u), float((q.w >> 20) & 15u), float((q.w >> 24) & 15u), float((q.w >> 28) & 15u)) - 8.0f;
+      const ulong x_off = ulong(g) << 5;
+      for (uint r = 0u; r < nr; ++r) {
+        const device bfloat4* x4 = (const device bfloat4*)(X + ulong(r0 + r) * a.k + x_off);
+        float p = dot(float4(x4[0]), w0) + dot(float4(x4[1]), w1)
+                + dot(float4(x4[2]), w2) + dot(float4(x4[3]), w3)
+                + dot(float4(x4[4]), w4) + dot(float4(x4[5]), w5)
+                + dot(float4(x4[6]), w6) + dot(float4(x4[7]), w7);
+        acc[r] = fma(p, sc, acc[r]);
+      }
+    }
+    for (uint r = 0u; r < nr; ++r) {
+      const float s = ergo_xtree16(acc[r]);
+      if (c == 0u) {
+        const ulong at = ulong(r0 + r) * a.n + n;
+        if (MODE == 0u) ((device bfloat*)Yraw)[at] = bfloat(s);
+        else if (MODE == 1u) { const float v = max(float(bfloat(s)), 0.0f); ((device bfloat*)Yraw)[at] = bfloat(v * v); }
+        else ((device float*)Yraw)[at] = s;
+      }
+    }
+  }
+}
+
+kernel void ergo_q4_mv_bf16(const device bfloat* X [[buffer(0)]], const device uchar* Wp [[buffer(1)]],
+                            const device half* Ws [[buffer(2)]], device void* Y [[buffer(3)]],
+                            constant Q8HeadArgs& a [[buffer(4)]], uint tg_x [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+  ergo_q4_mv_gen<0u>(X, Wp, Ws, Y, a, tg_x, sg, nsg, lane);
+}
+kernel void ergo_q4_mv_relu2(const device bfloat* X [[buffer(0)]], const device uchar* Wp [[buffer(1)]],
+                             const device half* Ws [[buffer(2)]], device void* Y [[buffer(3)]],
+                             constant Q8HeadArgs& a [[buffer(4)]], uint tg_x [[threadgroup_position_in_grid]],
+                             uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+  ergo_q4_mv_gen<1u>(X, Wp, Ws, Y, a, tg_x, sg, nsg, lane);
+}
+kernel void ergo_q4_mv_f32(const device bfloat* X [[buffer(0)]], const device uchar* Wp [[buffer(1)]],
+                           const device half* Ws [[buffer(2)]], device void* Y [[buffer(3)]],
+                           constant Q8HeadArgs& a [[buffer(4)]], uint tg_x [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  ergo_q4_mv_gen<2u>(X, Wp, Ws, Y, a, tg_x, sg, nsg, lane);
+}
+
+template <uint MODE>
+inline void ergo_q4_mma_impl(const device bfloat* X, const device uchar* Wp, const device half* Ws,
+                             device void* Yraw, constant Q8HeadArgs& a,
+                             threadgroup bfloat* xs, threadgroup bfloat* ws, threadgroup float* ys,
+                             uint2 tg, uint tid, uint sg) {
+  constexpr uint BK = 32u, LD = 40u;
+  const uint r0 = tg.y * 32u, n0 = tg.x * 64u;
+  const uint sn = sg >> 1, sr = sg & 1u;
+  const uint groups = a.k >> 5;
+  const uint ln = tid >> 1;
+  const uint hc = (tid & 1u) * 16u;
+  const uint gn_w = n0 + ln;
+  simdgroup_float8x8 acc[2][4];
+  for (uint i = 0u; i < 2u; ++i)
+    for (uint j = 0u; j < 4u; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+
+  for (uint k0 = 0u; k0 < a.k; k0 += BK) {
+    {
+      const uint lr = tid >> 2, lc = (tid & 3u) * 8u;
+      const uint gr = r0 + lr;
+      if (gr < a.rows && k0 + lc < a.k) {
+        *(threadgroup uint4*)(xs + lr * LD + lc) = *(const device uint4*)(X + ulong(gr) * a.k + k0 + lc);
+      } else {
+        *(threadgroup uint4*)(xs + lr * LD + lc) = uint4(0u);
+      }
+    }
+    threadgroup bfloat4* dst = (threadgroup bfloat4*)(ws + ln * LD + hc);
+    if (gn_w < a.n && k0 + hc < a.k) {
+      const float sc = float(Ws[ulong(gn_w) * groups + (k0 >> 5)]);
+      const uint2 q = *(const device uint2*)(Wp + ulong(gn_w) * (a.k >> 1) + ((k0 + hc) >> 1));
+      dst[0] = bfloat4((float4(float(q.x & 15u), float((q.x >> 4) & 15u), float((q.x >> 8) & 15u), float((q.x >> 12) & 15u)) - 8.0f) * sc);
+      dst[1] = bfloat4((float4(float((q.x >> 16) & 15u), float((q.x >> 20) & 15u), float((q.x >> 24) & 15u), float((q.x >> 28) & 15u)) - 8.0f) * sc);
+      dst[2] = bfloat4((float4(float(q.y & 15u), float((q.y >> 4) & 15u), float((q.y >> 8) & 15u), float((q.y >> 12) & 15u)) - 8.0f) * sc);
+      dst[3] = bfloat4((float4(float((q.y >> 16) & 15u), float((q.y >> 20) & 15u), float((q.y >> 24) & 15u), float((q.y >> 28) & 15u)) - 8.0f) * sc);
+    } else {
+      const bfloat4 z = bfloat4(bfloat(0.0f));
+      dst[0] = z; dst[1] = z; dst[2] = z; dst[3] = z;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint kk = 0u; kk < BK; kk += 8u) {
+      simdgroup_bfloat8x8 xa[2], wb[4];
+      for (uint i = 0u; i < 2u; ++i) simdgroup_load(xa[i], xs + (sr * 16u + i * 8u) * LD + kk, LD);
+      for (uint j = 0u; j < 4u; ++j) simdgroup_load(wb[j], ws + (sn * 32u + j * 8u) * LD + kk, LD, ulong2(0, 0), true);
+      for (uint i = 0u; i < 2u; ++i)
+        for (uint j = 0u; j < 4u; ++j) simdgroup_multiply_accumulate(acc[i][j], xa[i], wb[j], acc[i][j]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  for (uint i = 0u; i < 2u; ++i)
+    for (uint j = 0u; j < 4u; ++j)
+      simdgroup_store(acc[i][j], ys + (sr * 16u + i * 8u) * 64u + sn * 32u + j * 8u, 64u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint idx = tid; idx < 32u * 64u; idx += 128u) {
+    const uint lr = idx >> 6, lc = idx & 63u;
+    const uint gr = r0 + lr, gn = n0 + lc;
+    if (gr < a.rows && gn < a.n) {
+      const float s = ys[idx];
+      const ulong at = ulong(gr) * a.n + gn;
+      if (MODE == 0u) ((device bfloat*)Yraw)[at] = bfloat(s);
+      else if (MODE == 1u) { const float v = max(float(bfloat(s)), 0.0f); ((device bfloat*)Yraw)[at] = bfloat(v * v); }
+      else ((device float*)Yraw)[at] = s;
+    }
+  }
+}
+
+kernel void ergo_q4_mma_bf16(const device bfloat* X [[buffer(0)]], const device uchar* Wp [[buffer(1)]],
+                             const device half* Ws [[buffer(2)]], device void* Y [[buffer(3)]],
+                             constant Q8HeadArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup bfloat xs[32u * 40u], ws[64u * 40u]; threadgroup float ys[32u * 64u];
+  ergo_q4_mma_impl<0u>(X, Wp, Ws, Y, a, xs, ws, ys, tg, tid, sg);
+}
+kernel void ergo_q4_mma_relu2(const device bfloat* X [[buffer(0)]], const device uchar* Wp [[buffer(1)]],
+                              const device half* Ws [[buffer(2)]], device void* Y [[buffer(3)]],
+                              constant Q8HeadArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup bfloat xs[32u * 40u], ws[64u * 40u]; threadgroup float ys[32u * 64u];
+  ergo_q4_mma_impl<1u>(X, Wp, Ws, Y, a, xs, ws, ys, tg, tid, sg);
+}
+kernel void ergo_q4_mma_f32(const device bfloat* X [[buffer(0)]], const device uchar* Wp [[buffer(1)]],
+                            const device half* Ws [[buffer(2)]], device void* Y [[buffer(3)]],
+                            constant Q8HeadArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup bfloat xs[32u * 40u], ws[64u * 40u]; threadgroup float ys[32u * 64u];
+  ergo_q4_mma_impl<2u>(X, Wp, Ws, Y, a, xs, ws, ys, tg, tid, sg);
+}

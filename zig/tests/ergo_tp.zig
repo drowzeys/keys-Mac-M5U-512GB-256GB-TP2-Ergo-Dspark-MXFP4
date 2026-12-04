@@ -81,7 +81,7 @@ fn pickBayesDepth(confs: []const f32, max_k: usize, base_ms: f64, slope_ms: f64,
     // Maximize E[tokens(k)] / cost_ms(k) over k in 0..max_k using 2-bucket martingale calibration.
     // Uses the exact measured 64L step curve for TP=2 vs single 512 GB Mac Studio.
     const tfq_tbl_2m = [9]f64{ 48.5, 56.0, 68.5, 82.0, 95.5, 109.0, 122.5, 136.0, 149.5 };
-    const tfq_tbl_1m = [9]f64{ 62.3, 87.5, 106.0, 124.5, 143.0, 161.5, 180.0, 198.5, 217.0 };
+    const tfq_tbl_1m = [9]f64{ 49.6, 68.0, 87.0, 106.0, 125.0, 144.0, 163.0, 182.0, 201.0 };
     const tfq_tbl = if (tp_on) tfq_tbl_2m else tfq_tbl_1m;
     const use_tbl = is_tfq and ((tp_on and slope_ms > 13.0) or (!tp_on and slope_ms > 18.0));
     const c0: f64 = if (use_tbl) tfq_tbl[0] else base_ms;

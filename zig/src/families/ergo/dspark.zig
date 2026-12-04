@@ -582,7 +582,11 @@ pub const Drafter = struct {
         e.setBuffer(qm.s.?, 0, 2);
         e.setBuffer(y, y_off, 3);
         e.setValue(DsQArgs{ .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k) }, 4);
-        e.dispatchGroups(mtl.Size.of((n + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+        if (qm.bits == 4) {
+            e.dispatchGroups(mtl.Size.of((n + 7) / 8, 1, 1), mtl.Size.of(128, 1, 1));
+        } else {
+            e.dispatchGroups(mtl.Size.of((n + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+        }
     }
 
     fn dp(d: *const Drafter, k: DsPipe) mtl.Pipeline {
@@ -1056,13 +1060,16 @@ pub const Drafter = struct {
             e.barrier();
 
             if (d.target.weights.head_q8_w) |hqw| {
-                e.setPipeline(d.target.pipe(if (B == 8) .q8_mv_f32_r8 else .q8_mv_f32_r9));
+                const use_head_nax = (B <= 16 and d.target.new_mm and platform.c.getenv("ERGO_DSPARK_HEAD_NAX") != null);
+                e.setPipeline(if (use_head_nax) d.target.q8_nax_r16_f32 else d.target.pipe(if (B == 8) .q8_mv_f32_r8 else .q8_mv_f32_r9));
                 e.setBuffer(d.x, 0, 0);
                 e.setBuffer(hqw, 0, 1);
                 e.setBuffer(d.target.weights.head_q8_s.?, 0, 2);
                 e.setBuffer(d.logits, 0, 3);
                 e.setValue(DsQArgs{ .rows = @intCast(B), .n = c.vocab, .k = c.hidden }, 4);
-                if (B == 8) {
+                if (use_head_nax) {
+                    e.dispatchGroups(mtl.Size.of((c.vocab + 127) / 128, 1, 1), mtl.Size.of(128, 1, 1));
+                } else if (B == 8) {
                     e.dispatchGroups(mtl.Size.of((c.vocab + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
                 } else {
                     e.dispatchGroups(mtl.Size.of((c.vocab + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));

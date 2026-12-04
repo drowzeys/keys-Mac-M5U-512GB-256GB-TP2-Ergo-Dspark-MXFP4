@@ -490,7 +490,7 @@ pub const Backend = struct {
             const cal_t: f64 = if (is_tfq) std.math.clamp(self.calt_acc / @max(self.calt_pred, 1e-3), 0.35, 1.35) else 1.0;
             if (is_tfq and self.auto_bayes) {
                 const tfq_tbl_2m = [9]f64{ 48.5, 56.0, 68.5, 82.0, 95.5, 109.0, 122.5, 136.0, 149.5 };
-                const tfq_tbl_1m = [9]f64{ 62.3, 87.5, 106.0, 124.5, 143.0, 161.5, 180.0, 198.5, 217.0 };
+                const tfq_tbl_1m = [9]f64{ 49.6, 68.0, 87.0, 106.0, 125.0, 144.0, 163.0, 182.0, 201.0 };
                 const tfq_tbl = if (self.model.tp.on()) tfq_tbl_2m else tfq_tbl_1m;
                 var best_k: usize = 0;
                 var best_tps: f64 = 1.0 / tfq_tbl[0];
