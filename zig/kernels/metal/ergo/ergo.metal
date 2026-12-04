@@ -2108,6 +2108,80 @@ kernel void ergo_argmax_val_f32(const device float* logits [[buffer(0)]], device
   }
 }
 
+// Comptime-unrolled 1-pass Q8_0 GEMV (MODE: 0=bf16, 1=relu2->bf16, 2=f32; R=1,2,3,4,8,9 in registers, 1 DRAM pass!)
+template <uint MODE, uint R, bool EXACT>
+inline void ergo_q8_mv_fixed(const device bfloat* X, const device char* Wp, const device half* Ws,
+                             device void* Yraw, constant Q8HeadArgs& a, uint tg_x, uint sg, uint nsg, uint lane) {
+  const uint n = (tg_x * nsg + sg) * 4u + (lane >> 3);
+  const uint c = lane & 7u;
+  if (n >= a.n) return;
+  const uint groups = a.k >> 5;
+  const device char* wp = Wp + ulong(n) * a.k;
+  const device half* ws = Ws + ulong(n) * groups;
+  float acc[R];
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < R; ++r) acc[r] = 0.0f;
+  for (uint g = c; g < groups; g += 8u) {
+    const float sc = float(ws[g]);
+    const device char4* w4 = (const device char4*)(wp + 32u * g);
+    const float4 w0 = float4(w4[0]), w1 = float4(w4[1]), w2 = float4(w4[2]), w3 = float4(w4[3]);
+    const float4 w4v = float4(w4[4]), w5 = float4(w4[5]), w6 = float4(w4[6]), w7 = float4(w4[7]);
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < R; ++r) {
+      if (EXACT || r < a.rows) {
+        const device bfloat* x = X + ulong(r) * a.k + 32u * g;
+        float p = dot(float4(*(const device bfloat4*)(x + 0u)), w0)
+                + dot(float4(*(const device bfloat4*)(x + 4u)), w1)
+                + dot(float4(*(const device bfloat4*)(x + 8u)), w2)
+                + dot(float4(*(const device bfloat4*)(x + 12u)), w3)
+                + dot(float4(*(const device bfloat4*)(x + 16u)), w4v)
+                + dot(float4(*(const device bfloat4*)(x + 20u)), w5)
+                + dot(float4(*(const device bfloat4*)(x + 24u)), w6)
+                + dot(float4(*(const device bfloat4*)(x + 28u)), w7);
+        acc[r] = fma(p, sc, acc[r]);
+      }
+    }
+  }
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < R; ++r) {
+    if (EXACT || r < a.rows) {
+      const float s = ergo_xtree8(acc[r]);
+      if (c == 0u) {
+        const ulong at = ulong(r) * a.n + n;
+        if (MODE == 0u) ((device bfloat*)Yraw)[at] = bfloat(s);
+        else if (MODE == 1u) { const float v = max(float(bfloat(s)), 0.0f); ((device bfloat*)Yraw)[at] = bfloat(v * v); }
+        else ((device float*)Yraw)[at] = s;
+      }
+    }
+  }
+}
+
+#define DEF_Q8_MV(NAME, MODE, R, EXACT) \
+kernel void NAME(const device bfloat* X [[buffer(0)]], const device char* Wp [[buffer(1)]], \
+                 const device half* Ws [[buffer(2)]], device void* Y [[buffer(3)]], \
+                 constant Q8HeadArgs& a [[buffer(4)]], uint tg_x [[threadgroup_position_in_grid]], \
+                 uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]]) { \
+  ergo_q8_mv_fixed<MODE, R, EXACT>(X, Wp, Ws, Y, a, tg_x, sg, nsg, lane); \
+}
+
+DEF_Q8_MV(ergo_q8_mv_bf16_r1, 0u, 1u, true)
+DEF_Q8_MV(ergo_q8_mv_bf16_r2, 0u, 2u, true)
+DEF_Q8_MV(ergo_q8_mv_bf16_r3, 0u, 3u, true)
+DEF_Q8_MV(ergo_q8_mv_bf16_r4, 0u, 4u, true)
+DEF_Q8_MV(ergo_q8_mv_bf16_r9, 0u, 9u, false)
+DEF_Q8_MV(ergo_q8_mv_relu2_r1, 1u, 1u, true)
+DEF_Q8_MV(ergo_q8_mv_relu2_r2, 1u, 2u, true)
+DEF_Q8_MV(ergo_q8_mv_relu2_r3, 1u, 3u, true)
+DEF_Q8_MV(ergo_q8_mv_relu2_r4, 1u, 4u, true)
+DEF_Q8_MV(ergo_q8_mv_relu2_r9, 1u, 9u, false)
+DEF_Q8_MV(ergo_q8_mv_f32_r1, 2u, 1u, true)
+DEF_Q8_MV(ergo_q8_mv_f32_r2, 2u, 2u, true)
+DEF_Q8_MV(ergo_q8_mv_f32_r3, 2u, 3u, true)
+DEF_Q8_MV(ergo_q8_mv_f32_r4, 2u, 4u, true)
+DEF_Q8_MV(ergo_q8_mv_f32_r8, 2u, 8u, true)
+DEF_Q8_MV(ergo_q8_mv_f32_r9, 2u, 9u, false)
+
 // Templated coalesced Q8_0 GEMV for rows=1..16 (MODE: 0=bf16, 1=relu2->bf16, 2=f32)
 template <uint MODE>
 inline void ergo_q8_mv_impl(const device bfloat* X, const device char* Wp, const device half* Ws,

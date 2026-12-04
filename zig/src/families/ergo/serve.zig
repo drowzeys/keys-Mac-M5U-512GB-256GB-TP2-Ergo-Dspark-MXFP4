@@ -489,11 +489,9 @@ pub const Backend = struct {
             const cal0: f64 = if (is_tfq) std.math.clamp(self.cal0_acc / @max(self.cal0_pred, 1e-3), 0.45, 1.20) else 1.0;
             const cal_t: f64 = if (is_tfq) std.math.clamp(self.calt_acc / @max(self.calt_pred, 1e-3), 0.35, 1.35) else 1.0;
             if (is_tfq and self.auto_bayes) {
-                const base_ms: f64 = 52.5;
-                const slope_ms: f64 = 16.8;
-                const curve_ms: f64 = 0.70;
+                const tfq_tbl = [9]f64{ 48.5, 56.0, 68.5, 82.0, 95.5, 109.0, 122.5, 136.0, 149.5 };
                 var best_k: usize = 0;
-                var best_tps: f64 = 1.0 / base_ms;
+                var best_tps: f64 = 1.0 / tfq_tbl[0];
                 var prod: f64 = 1.0;
                 var etok: f64 = 1.0;
                 for (0..depth) |k| {
@@ -502,9 +500,7 @@ pub const Backend = struct {
                     const c_j = if (k == 0) cal0 else cal_t;
                     prod *= std.math.clamp(@as(f64, conf[k]) * c_j, 0.0, 0.995);
                     etok += prod;
-                    const kf: f64 = @floatFromInt(k + 1);
-                    const cost = @max(base_ms + slope_ms * kf - 0.5 * curve_ms * kf * (kf - 1.0), base_ms);
-                    const tps = etok / cost;
+                    const tps = etok / tfq_tbl[k + 1];
                     if (tps > best_tps) {
                         best_tps = tps;
                         best_k = k + 1;

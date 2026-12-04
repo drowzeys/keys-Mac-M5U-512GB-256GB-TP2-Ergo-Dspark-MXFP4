@@ -1384,6 +1384,74 @@ kernel void ergo_tfq5_reduce_y_up(
     ergo_tfq5_reduce_y_impl<true>(part, su_sv, descs, slots, nslots, pairs, tids, Y, a, gid, lane);
 }
 
+// Minimal-register bn==1 specialized kernel for n==1 (identical FP32 math to h32 bn==1!)
+kernel void ergo_tfq5_splitk_r6_h32_b1(
+    const device float* X_rot          [[buffer(0)]],
+    const device uint* W               [[buffer(1)]],
+    const device half* scales          [[buffer(2)]],
+    constant half* lut_fp16            [[buffer(3)]],
+    const device Tfq5ExpertDesc* descs [[buffer(4)]],
+    const device uint* slots           [[buffer(5)]],
+    const device uint* nslots          [[buffer(6)]],
+    device float* part                 [[buffer(7)]],
+    constant ErgoTfq5SplitArgs& a      [[buffer(8)]],
+    uint3 gid                          [[threadgroup_position_in_grid]],
+    ushort lane                        [[thread_index_in_simdgroup]]
+) {
+    const uint slot = gid.y;
+    if (slot >= nslots[0]) return;
+    const uint global_tr = gid.x;
+    const uint rb = global_tr >> 3;
+    const uint tr = global_tr & 7u;
+    if (rb * 128u >= a.N) return;
+
+    const uint kp = gid.z;
+    const uint n_bc = a.K >> 7;
+    const uint bc_start = (kp * n_bc) / a.ksplit;
+    const uint bc_end   = ((kp + 1u) * n_bc) / a.ksplit;
+
+    const uint e = slots[3u * slot] - a.first;
+    const uint base = slots[3u * slot + 1u];
+    const Tfq5ExpertDesc desc = descs[e];
+    const device uint* W_rb = W + desc.word_off + ulong(rb) * n_bc * (64ul * 24ul);
+    const device half* sc_row = scales + ulong(desc.sc_off) + ulong(rb) * n_bc;
+
+    const uint b0_l = 19u + 24u * uint(lane);
+    const ushort widx = ushort(b0_l >> 5);
+    const ushort widx_m1 = (widx > 0u) ? (widx - 1u) : 0u;
+    const uint off = b0_l & 31u;
+    const uint g = uint(lane) >> 2;
+    const uint t = (uint(lane) & 3u) << 1;
+
+    float acc_lo = 0.0f, acc_hi = 0.0f;
+    const device float* x_row = X_rot + ulong(base) * a.K;
+    for (uint bc = bc_start; bc < bc_end; ++bc) {
+        const ulong blk_w = ulong(bc) * (64ul * 24ul);
+        const device float* x_bc = x_row + bc * 128u + t;
+        float blk_lo = 0.0f, blk_hi = 0.0f;
+        TFQ5_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+            const device uint* tw_ptr = W_rb + blk_w + ulong(8u * tc8 + tr) * 24ul;
+            half wv[8];
+            tfq5_decode_r6_fast(tw_ptr, lut_fp16, lane, widx, widx_m1, off, wv);
+            const device float* xp = x_bc + tc8 * 16u;
+            const float2 x01 = *(const device float2*)(xp);
+            const float2 x23 = *(const device float2*)(xp + 8u);
+            blk_lo = fma(float(wv[0]), x01.x, fma(float(wv[1]), x01.y, fma(float(wv[2]), x23.x, fma(float(wv[3]), x23.y, blk_lo))));
+            blk_hi = fma(float(wv[4]), x01.x, fma(float(wv[5]), x01.y, fma(float(wv[6]), x23.x, fma(float(wv[7]), x23.y, blk_hi))));
+        }
+        const float fsc = float(sc_row[bc]);
+        acc_lo = fma(blk_lo, fsc, acc_lo);
+        acc_hi = fma(blk_hi, fsc, acc_hi);
+    }
+    acc_lo += simd_shuffle_xor(acc_lo, 1); acc_lo += simd_shuffle_xor(acc_lo, 2);
+    acc_hi += simd_shuffle_xor(acc_hi, 1); acc_hi += simd_shuffle_xor(acc_hi, 2);
+    if ((lane & 3u) == 0u) {
+        device float* dst = part + (ulong(kp) * a.total_pairs + base) * a.N + rb * 128u + tr * 16u;
+        dst[g]      = acc_lo;
+        dst[g + 8u] = acc_hi;
+    }
+}
+
 // Grid: (N / 16, max_slots, ksplit) of 32 threads (1 simdgroup/TG, 4 KiB fp16 LUT, 0 TG mem, 0 barriers!)
 kernel void ergo_tfq5_splitk_r6_h32(
     const device float* X_rot          [[buffer(0)]],
@@ -1454,15 +1522,13 @@ kernel void ergo_tfq5_splitk_r6_h32(
                 dst[g]      = acc_lo;
                 dst[g + 8u] = acc_hi;
             }
-        } else {
-            float acc_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            float acc_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            const device float* xr[4];
-            for (uint m = 0u; m < bn; ++m) xr[m] = X_rot + ulong(base + b0 + m) * a.K;
+        } else if (bn == 2u) {
+            float a0_lo = 0.0f, a0_hi = 0.0f, a1_lo = 0.0f, a1_hi = 0.0f;
+            const device float* xr0 = X_rot + ulong(base + b0) * a.K;
+            const device float* xr1 = X_rot + ulong(base + b0 + 1u) * a.K;
             for (uint bc = bc_start; bc < bc_end; ++bc) {
                 const ulong blk_w = ulong(bc) * (64ul * 24ul);
-                float blk_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                float blk_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float b0_lo = 0.0f, b0_hi = 0.0f, b1_lo = 0.0f, b1_hi = 0.0f;
                 TFQ5_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
                     const device uint* tw_ptr = W_rb + blk_w + ulong(8u * tc8 + tr) * 24ul;
                     half wv[8];
@@ -1470,29 +1536,128 @@ kernel void ergo_tfq5_splitk_r6_h32(
                     const float w0 = float(wv[0]), w1 = float(wv[1]), w2 = float(wv[2]), w3 = float(wv[3]);
                     const float w4 = float(wv[4]), w5 = float(wv[5]), w6 = float(wv[6]), w7 = float(wv[7]);
                     const uint xoff = bc * 128u + tc8 * 16u + t;
-                    for (uint m = 0u; m < bn; ++m) {
-                        const device float* xp = xr[m] + xoff;
-                        const float2 x01 = *(const device float2*)(xp);
-                        const float2 x23 = *(const device float2*)(xp + 8u);
-                        blk_lo[m] = fma(w0, x01.x, fma(w1, x01.y, fma(w2, x23.x, fma(w3, x23.y, blk_lo[m]))));
-                        blk_hi[m] = fma(w4, x01.x, fma(w5, x01.y, fma(w6, x23.x, fma(w7, x23.y, blk_hi[m]))));
-                    }
+                    const float2 p01 = *(const device float2*)(xr0 + xoff);
+                    const float2 p23 = *(const device float2*)(xr0 + xoff + 8u);
+                    b0_lo = fma(w0, p01.x, fma(w1, p01.y, fma(w2, p23.x, fma(w3, p23.y, b0_lo))));
+                    b0_hi = fma(w4, p01.x, fma(w5, p01.y, fma(w6, p23.x, fma(w7, p23.y, b0_hi))));
+                    const float2 q01 = *(const device float2*)(xr1 + xoff);
+                    const float2 q23 = *(const device float2*)(xr1 + xoff + 8u);
+                    b1_lo = fma(w0, q01.x, fma(w1, q01.y, fma(w2, q23.x, fma(w3, q23.y, b1_lo))));
+                    b1_hi = fma(w4, q01.x, fma(w5, q01.y, fma(w6, q23.x, fma(w7, q23.y, b1_hi))));
                 }
                 const float fsc = float(sc_row[bc]);
-                for (uint m = 0u; m < bn; ++m) {
-                    acc_lo[m] = fma(blk_lo[m], fsc, acc_lo[m]);
-                    acc_hi[m] = fma(blk_hi[m], fsc, acc_hi[m]);
-                }
+                a0_lo = fma(b0_lo, fsc, a0_lo); a0_hi = fma(b0_hi, fsc, a0_hi);
+                a1_lo = fma(b1_lo, fsc, a1_lo); a1_hi = fma(b1_hi, fsc, a1_hi);
             }
-            for (uint m = 0u; m < bn; ++m) {
-                float lo = acc_lo[m], hi = acc_hi[m];
-                lo += simd_shuffle_xor(lo, 1); lo += simd_shuffle_xor(lo, 2);
-                hi += simd_shuffle_xor(hi, 1); hi += simd_shuffle_xor(hi, 2);
-                if ((lane & 3u) == 0u) {
-                    device float* dst = part + (ulong(kp) * a.total_pairs + (base + b0 + m)) * a.N + rb * 128u + tr * 16u;
-                    dst[g]      = lo;
-                    dst[g + 8u] = hi;
+            a0_lo += simd_shuffle_xor(a0_lo, 1); a0_lo += simd_shuffle_xor(a0_lo, 2);
+            a0_hi += simd_shuffle_xor(a0_hi, 1); a0_hi += simd_shuffle_xor(a0_hi, 2);
+            a1_lo += simd_shuffle_xor(a1_lo, 1); a1_lo += simd_shuffle_xor(a1_lo, 2);
+            a1_hi += simd_shuffle_xor(a1_hi, 1); a1_hi += simd_shuffle_xor(a1_hi, 2);
+            if ((lane & 3u) == 0u) {
+                device float* d0 = part + (ulong(kp) * a.total_pairs + (base + b0)) * a.N + rb * 128u + tr * 16u;
+                d0[g] = a0_lo; d0[g + 8u] = a0_hi;
+                device float* d1 = part + (ulong(kp) * a.total_pairs + (base + b0 + 1u)) * a.N + rb * 128u + tr * 16u;
+                d1[g] = a1_lo; d1[g + 8u] = a1_hi;
+            }
+        } else if (bn == 3u) {
+            float a0_lo = 0.0f, a0_hi = 0.0f, a1_lo = 0.0f, a1_hi = 0.0f, a2_lo = 0.0f, a2_hi = 0.0f;
+            const device float* xr0 = X_rot + ulong(base + b0) * a.K;
+            const device float* xr1 = X_rot + ulong(base + b0 + 1u) * a.K;
+            const device float* xr2 = X_rot + ulong(base + b0 + 2u) * a.K;
+            for (uint bc = bc_start; bc < bc_end; ++bc) {
+                const ulong blk_w = ulong(bc) * (64ul * 24ul);
+                float b0_lo = 0.0f, b0_hi = 0.0f, b1_lo = 0.0f, b1_hi = 0.0f, b2_lo = 0.0f, b2_hi = 0.0f;
+                TFQ5_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+                    const device uint* tw_ptr = W_rb + blk_w + ulong(8u * tc8 + tr) * 24ul;
+                    half wv[8];
+                    tfq5_decode_r6_fast(tw_ptr, lut_fp16, lane, widx, widx_m1, off, wv);
+                    const float w0 = float(wv[0]), w1 = float(wv[1]), w2 = float(wv[2]), w3 = float(wv[3]);
+                    const float w4 = float(wv[4]), w5 = float(wv[5]), w6 = float(wv[6]), w7 = float(wv[7]);
+                    const uint xoff = bc * 128u + tc8 * 16u + t;
+                    const float2 p01 = *(const device float2*)(xr0 + xoff), p23 = *(const device float2*)(xr0 + xoff + 8u);
+                    b0_lo = fma(w0, p01.x, fma(w1, p01.y, fma(w2, p23.x, fma(w3, p23.y, b0_lo))));
+                    b0_hi = fma(w4, p01.x, fma(w5, p01.y, fma(w6, p23.x, fma(w7, p23.y, b0_hi))));
+                    const float2 q01 = *(const device float2*)(xr1 + xoff), q23 = *(const device float2*)(xr1 + xoff + 8u);
+                    b1_lo = fma(w0, q01.x, fma(w1, q01.y, fma(w2, q23.x, fma(w3, q23.y, b1_lo))));
+                    b1_hi = fma(w4, q01.x, fma(w5, q01.y, fma(w6, q23.x, fma(w7, q23.y, b1_hi))));
+                    const float2 r01 = *(const device float2*)(xr2 + xoff), r23 = *(const device float2*)(xr2 + xoff + 8u);
+                    b2_lo = fma(w0, r01.x, fma(w1, r01.y, fma(w2, r23.x, fma(w3, r23.y, b2_lo))));
+                    b2_hi = fma(w4, r01.x, fma(w5, r01.y, fma(w6, r23.x, fma(w7, r23.y, b2_hi))));
                 }
+                const float fsc = float(sc_row[bc]);
+                a0_lo = fma(b0_lo, fsc, a0_lo); a0_hi = fma(b0_hi, fsc, a0_hi);
+                a1_lo = fma(b1_lo, fsc, a1_lo); a1_hi = fma(b1_hi, fsc, a1_hi);
+                a2_lo = fma(b2_lo, fsc, a2_lo); a2_hi = fma(b2_hi, fsc, a2_hi);
+            }
+            a0_lo += simd_shuffle_xor(a0_lo, 1); a0_lo += simd_shuffle_xor(a0_lo, 2);
+            a0_hi += simd_shuffle_xor(a0_hi, 1); a0_hi += simd_shuffle_xor(a0_hi, 2);
+            a1_lo += simd_shuffle_xor(a1_lo, 1); a1_lo += simd_shuffle_xor(a1_lo, 2);
+            a1_hi += simd_shuffle_xor(a1_hi, 1); a1_hi += simd_shuffle_xor(a1_hi, 2);
+            a2_lo += simd_shuffle_xor(a2_lo, 1); a2_lo += simd_shuffle_xor(a2_lo, 2);
+            a2_hi += simd_shuffle_xor(a2_hi, 1); a2_hi += simd_shuffle_xor(a2_hi, 2);
+            if ((lane & 3u) == 0u) {
+                device float* d0 = part + (ulong(kp) * a.total_pairs + (base + b0)) * a.N + rb * 128u + tr * 16u;
+                d0[g] = a0_lo; d0[g + 8u] = a0_hi;
+                device float* d1 = part + (ulong(kp) * a.total_pairs + (base + b0 + 1u)) * a.N + rb * 128u + tr * 16u;
+                d1[g] = a1_lo; d1[g + 8u] = a1_hi;
+                device float* d2 = part + (ulong(kp) * a.total_pairs + (base + b0 + 2u)) * a.N + rb * 128u + tr * 16u;
+                d2[g] = a2_lo; d2[g + 8u] = a2_hi;
+            }
+        } else {
+            // bn == 4u (comptime unrolled: zero thread-local stack spills!)
+            float a0_lo = 0.0f, a0_hi = 0.0f, a1_lo = 0.0f, a1_hi = 0.0f;
+            float a2_lo = 0.0f, a2_hi = 0.0f, a3_lo = 0.0f, a3_hi = 0.0f;
+            const device float* xr0 = X_rot + ulong(base + b0) * a.K;
+            const device float* xr1 = X_rot + ulong(base + b0 + 1u) * a.K;
+            const device float* xr2 = X_rot + ulong(base + b0 + 2u) * a.K;
+            const device float* xr3 = X_rot + ulong(base + b0 + 3u) * a.K;
+            for (uint bc = bc_start; bc < bc_end; ++bc) {
+                const ulong blk_w = ulong(bc) * (64ul * 24ul);
+                float b0_lo = 0.0f, b0_hi = 0.0f, b1_lo = 0.0f, b1_hi = 0.0f;
+                float b2_lo = 0.0f, b2_hi = 0.0f, b3_lo = 0.0f, b3_hi = 0.0f;
+                TFQ5_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+                    const device uint* tw_ptr = W_rb + blk_w + ulong(8u * tc8 + tr) * 24ul;
+                    half wv[8];
+                    tfq5_decode_r6_fast(tw_ptr, lut_fp16, lane, widx, widx_m1, off, wv);
+                    const float w0 = float(wv[0]), w1 = float(wv[1]), w2 = float(wv[2]), w3 = float(wv[3]);
+                    const float w4 = float(wv[4]), w5 = float(wv[5]), w6 = float(wv[6]), w7 = float(wv[7]);
+                    const uint xoff = bc * 128u + tc8 * 16u + t;
+                    const float2 p01 = *(const device float2*)(xr0 + xoff), p23 = *(const device float2*)(xr0 + xoff + 8u);
+                    b0_lo = fma(w0, p01.x, fma(w1, p01.y, fma(w2, p23.x, fma(w3, p23.y, b0_lo))));
+                    b0_hi = fma(w4, p01.x, fma(w5, p01.y, fma(w6, p23.x, fma(w7, p23.y, b0_hi))));
+                    const float2 q01 = *(const device float2*)(xr1 + xoff), q23 = *(const device float2*)(xr1 + xoff + 8u);
+                    b1_lo = fma(w0, q01.x, fma(w1, q01.y, fma(w2, q23.x, fma(w3, q23.y, b1_lo))));
+                    b1_hi = fma(w4, q01.x, fma(w5, q01.y, fma(w6, q23.x, fma(w7, q23.y, b1_hi))));
+                    const float2 r01 = *(const device float2*)(xr2 + xoff), r23 = *(const device float2*)(xr2 + xoff + 8u);
+                    b2_lo = fma(w0, r01.x, fma(w1, r01.y, fma(w2, r23.x, fma(w3, r23.y, b2_lo))));
+                    b2_hi = fma(w4, r01.x, fma(w5, r01.y, fma(w6, r23.x, fma(w7, r23.y, b2_hi))));
+                    const float2 s01 = *(const device float2*)(xr3 + xoff), s23 = *(const device float2*)(xr3 + xoff + 8u);
+                    b3_lo = fma(w0, s01.x, fma(w1, s01.y, fma(w2, s23.x, fma(w3, s23.y, b3_lo))));
+                    b3_hi = fma(w4, s01.x, fma(w5, s01.y, fma(w6, s23.x, fma(w7, s23.y, b3_hi))));
+                }
+                const float fsc = float(sc_row[bc]);
+                a0_lo = fma(b0_lo, fsc, a0_lo); a0_hi = fma(b0_hi, fsc, a0_hi);
+                a1_lo = fma(b1_lo, fsc, a1_lo); a1_hi = fma(b1_hi, fsc, a1_hi);
+                a2_lo = fma(b2_lo, fsc, a2_lo); a2_hi = fma(b2_hi, fsc, a2_hi);
+                a3_lo = fma(b3_lo, fsc, a3_lo); a3_hi = fma(b3_hi, fsc, a3_hi);
+            }
+            a0_lo += simd_shuffle_xor(a0_lo, 1); a0_lo += simd_shuffle_xor(a0_lo, 2);
+            a0_hi += simd_shuffle_xor(a0_hi, 1); a0_hi += simd_shuffle_xor(a0_hi, 2);
+            a1_lo += simd_shuffle_xor(a1_lo, 1); a1_lo += simd_shuffle_xor(a1_lo, 2);
+            a1_hi += simd_shuffle_xor(a1_hi, 1); a1_hi += simd_shuffle_xor(a1_hi, 2);
+            a2_lo += simd_shuffle_xor(a2_lo, 1); a2_lo += simd_shuffle_xor(a2_lo, 2);
+            a2_hi += simd_shuffle_xor(a2_hi, 1); a2_hi += simd_shuffle_xor(a2_hi, 2);
+            a3_lo += simd_shuffle_xor(a3_lo, 1); a3_lo += simd_shuffle_xor(a3_lo, 2);
+            a3_hi += simd_shuffle_xor(a3_hi, 1); a3_hi += simd_shuffle_xor(a3_hi, 2);
+            if ((lane & 3u) == 0u) {
+                device float* d0 = part + (ulong(kp) * a.total_pairs + (base + b0)) * a.N + rb * 128u + tr * 16u;
+                d0[g] = a0_lo; d0[g + 8u] = a0_hi;
+                device float* d1 = part + (ulong(kp) * a.total_pairs + (base + b0 + 1u)) * a.N + rb * 128u + tr * 16u;
+                d1[g] = a1_lo; d1[g + 8u] = a1_hi;
+                device float* d2 = part + (ulong(kp) * a.total_pairs + (base + b0 + 2u)) * a.N + rb * 128u + tr * 16u;
+                d2[g] = a2_lo; d2[g + 8u] = a2_hi;
+                device float* d3 = part + (ulong(kp) * a.total_pairs + (base + b0 + 3u)) * a.N + rb * 128u + tr * 16u;
+                d3[g] = a3_lo; d3[g + 8u] = a3_hi;
             }
         }
     }
@@ -1558,6 +1723,98 @@ kernel void ergo_tfq5_up_to_down_xrot(
     dst[lane + 32u] = v.y;
     dst[lane + 64u] = v.z;
     dst[lane + 96u] = v.w;
+}
+
+struct ErgoTfq5ReduceRmsArgs {
+    uint K;
+    uint N;
+    uint topk;
+    uint first;
+    uint ksplit;
+    uint total_pairs;
+    float eps;
+    uint pad0;
+};
+
+// Fused DOWN reduce + inv-FWHT + sv_down + bf16 rounding + per-expert RMSNorm -> xp_out!
+// Eliminates 64 dispatches, 64 barriers, and 2x xp_out DRAM round-trips per step.
+// Grid: (total_pairs, 1, 1) of 512 threads (16 simdgroups; 64 blocks of 128 -> 4 blocks/sg for N=8192).
+kernel void ergo_tfq5_reduce_y_down_rms(
+    const device float* part           [[buffer(0)]],
+    const device half* su_sv           [[buffer(1)]],
+    const device Tfq5ExpertDesc* descs [[buffer(2)]],
+    const device uint* slots           [[buffer(3)]],
+    const device uint* nslots          [[buffer(4)]],
+    const device uint* pairs           [[buffer(5)]],
+    const device uint* tids            [[buffer(6)]],
+    const device float* exp_norm       [[buffer(7)]],
+    device bfloat* Y                   [[buffer(8)]],
+    constant ErgoTfq5ReduceRmsArgs& a  [[buffer(9)]],
+    uint pos                           [[threadgroup_position_in_grid]],
+    ushort sg                          [[simdgroup_index_in_threadgroup]],
+    ushort lane                        [[thread_index_in_simdgroup]]
+) {
+    const uint ns = nslots[0];
+    if (ns == 0u) return;
+    const uint active = slots[3u * (ns - 1u) + 1u] + slots[3u * (ns - 1u) + 2u];
+    if (pos >= active) return;
+
+    const uint e = tids[pairs[pos]] - a.first;
+    const Tfq5ExpertDesc desc = descs[e];
+    const bool has_sv = ((desc.flags & TFQ5_FLAG_HAS_SV) != 0u) && (desc.sv_off != TFQ5_NO_VEC);
+    const device half* sv_ptr = has_sv ? (su_sv + desc.sv_off) : nullptr;
+    const ulong plane = ulong(a.total_pairs) * a.N;
+
+    float4 vals[4];
+    float sq = 0.0f;
+    TFQ5_UNROLL for (uint b = 0u; b < 4u; ++b) {
+        const uint r0 = (uint(sg) + b * 16u) * 128u;
+        float4 v = float4(0.0f);
+        if (r0 < a.N) {
+            const ulong base_off = ulong(pos) * a.N + r0;
+            for (uint kp = 0u; kp < a.ksplit; ++kp) {
+                const device float* p = part + ulong(kp) * plane + base_off;
+                v += float4(p[lane], p[lane + 32u], p[lane + 64u], p[lane + 96u]);
+            }
+            tfq5_fwht128_simd4(v, lane);
+            if (has_sv) {
+                v.x *= float(sv_ptr[r0 + lane +  0u]);
+                v.y *= float(sv_ptr[r0 + lane + 32u]);
+                v.z *= float(sv_ptr[r0 + lane + 64u]);
+                v.w *= float(sv_ptr[r0 + lane + 96u]);
+            }
+            // Exact bf16 rounding to match unfused reduce_y_down + expert_rms bit-for-bit
+            v = float4(float(bfloat(v.x)), float(bfloat(v.y)), float(bfloat(v.z)), float(bfloat(v.w)));
+            sq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, sq))));
+        }
+        vals[b] = v;
+    }
+
+    threadgroup float tg_sq[16];
+    float s = simd_sum(sq);
+    if (lane == 0u) tg_sq[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float x = (lane < 16u) ? tg_sq[lane] : 0.0f;
+        x = simd_sum(x);
+        if (lane == 0u) tg_sq[0] = precise::rsqrt(x / float(a.N) + a.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float rs = tg_sq[0];
+
+    const device float* nw = exp_norm + ulong(e) * a.N;
+    device bfloat* yrow = Y + ulong(pos) * a.N;
+    TFQ5_UNROLL for (uint b = 0u; b < 4u; ++b) {
+        const uint r0 = (uint(sg) + b * 16u) * 128u;
+        if (r0 < a.N) {
+            const float4 v = vals[b] * rs;
+            const uint i0 = r0 + uint(lane);
+            yrow[i0 +  0u] = bfloat(v.x * nw[i0 +  0u]);
+            yrow[i0 + 32u] = bfloat(v.y * nw[i0 + 32u]);
+            yrow[i0 + 64u] = bfloat(v.z * nw[i0 + 64u]);
+            yrow[i0 + 96u] = bfloat(v.w * nw[i0 + 96u]);
+        }
+    }
 }
 
 kernel void ergo_tfq5_reduce_y_down(

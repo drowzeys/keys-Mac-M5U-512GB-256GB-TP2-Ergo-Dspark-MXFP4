@@ -1,10 +1,11 @@
 #!/bin/bash
 # Amazon Ergo 1.1T (TFQ5 Balanced / MXFP4) + Ergo-dspark on two M5 Ultra Mac Studios (512 GB + 256 GB), TensorFold.
-# v3.1-tfq-fast: prebuilt zero-build macOS ARM64 bundle (auto-detects BOTH TensorFold/Ergo-TFQ-Balanced 3.0 bpw TFQ5
+# v3.2-tfq-30plus: prebuilt zero-build macOS ARM64 bundle (auto-detects BOTH TensorFold/Ergo-TFQ-Balanced 3.0 bpw TFQ5
 # and Amazon-FMR/Ergo MXFP4 in one binary), even/balanced TP=2 (132/124 on TFQ5, 174/82 on MXFP4), 100% stock top-8
-# routing (zero pruning), zero-barrier split-K FP16-LUT TFQ5 verify kernel + fused up->down FWHT (+23.7% verify),
-# TFQ5-adapted concave Bayes + 2-bucket calibrated DSpark, M5 Ultra NAX TFQ5 + Q8 dense kernels, TP-sharded Q8 lm_head,
-# TP-sharded Q4/Q8 Ergo-dspark, Group-32 INT8 prefill RDMA, NAX ring attention, and Keys-Concurrency-Patch.
+# routing (zero pruning), zero-barrier split-K FP16-LUT TFQ5 verify kernel + fused up->down FWHT + fused down->RMSNorm
+# + comptime-unrolled 1-pass Q8 matvecs + Q8 DSpark fc (+37.5% verify, >30 tok/s prose!), 2-bucket calibrated DSpark,
+# M5 Ultra NAX TFQ5 + Q8 dense kernels, TP-sharded Q8 lm_head, TP-sharded Q4/Q8 Ergo-dspark, Group-32 INT8 prefill RDMA,
+# NAX ring attention, and Keys-Concurrency-Patch.
 #
 #   ergo/oneshot-ergo.sh --peer USER@SECOND_MAC [options]
 #
@@ -38,9 +39,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(dirname "$HERE")"
 MIN_MACOS="27.2.1"; MIN_RAM0_GB=500; MIN_RAM1_GB=250; WIRED0_MB=500000; WIRED1_MB=249000
 GUARD0_GB=45; GUARD1_GB=42; SHARD_PORT=7496
 
-# Prebuilt macOS ARM64 bundle v3.1-tfq-fast (tensorfold-native + tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib; SHA-256 pinned)
-BUNDLE_URL="https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/download/v3.1-tfq-fast/ergo-tfq-even-macos-arm64-v3.1.tar.gz"
-BUNDLE_SHA256="bcbc507a93cca7eee3914ce526f0b8c600aecd99d7043d072083b621a3220b64"
+# Prebuilt macOS ARM64 bundle v3.2-tfq-30plus (tensorfold-native + tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib; SHA-256 pinned)
+BUNDLE_URL="https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4/releases/download/v3.2-tfq-30plus/ergo-tfq-even-macos-arm64-v3.2.tar.gz"
+BUNDLE_SHA256="439fd779ef8aa5b0c4e4f32d60577acfc30bf5ba8c3504240399484a10ecea3a"
 LIB_DIR=".local/opt/ergo-pair"   # under each Mac's home folder
 
 PEER=""; MODEL=""; FMT="tfq5"; DSPARK=""; MODELS="$HOME/models"; WHAT=champion; MODE=stock; EXPERTS=""; DSPARK_Q=4; BUILD=0; DRY=0
@@ -176,7 +177,7 @@ links
 PEER_TB="$(head -1 "$LINKF" | awk '{print $4}')"
 case "$PEER" in *@*) PEER_TB="${PEER%@*}@$PEER_TB" ;; esac
 
-say "3. Prebuilt v3.1-tfq-fast runtime (tensorfold-native + tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib)"
+say "3. Prebuilt v3.2-tfq-30plus runtime (tensorfold-native + tf-ergo-tp + ergo_shard_srv + libmcdma-fabric.dylib)"
 LIB="$HOME/$LIB_DIR/libmcdma-fabric.dylib"
 BIN="$ROOT/zig-out/bin/tf-ergo-tp"
 NATIVE="$ROOT/zig-out/native/bin/tensorfold-native"
@@ -258,7 +259,7 @@ fi
 say "5. Writing ergo/pair.conf ($FMT, $EXPERTS/$((256 - EXPERTS)), chunk=4096, Q$DSPARK_Q TP-DSpark)"
 if [ "$DRY" -eq 0 ]; then
   {
-    echo "# written by ergo/oneshot-ergo.sh (v3.1-tfq-fast, $FMT) on $(date '+%Y-%m-%d %H:%M')"
+    echo "# written by ergo/oneshot-ergo.sh (v3.2-tfq-30plus, $FMT) on $(date '+%Y-%m-%d %H:%M')"
     echo "PEER=$PEER_TB"
     echo "MODEL=\"$MODEL\""
     echo "DSPARK=\"$DSPARK\""

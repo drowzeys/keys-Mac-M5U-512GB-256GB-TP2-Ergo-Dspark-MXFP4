@@ -306,32 +306,40 @@ inline void ds_q4_mv_r8_impl(const device bfloat* X, const device uchar* Wp, con
   const device uchar* wp = Wp + ulong(n) * (a.k >> 1);
   const device half* ws = Ws + ulong(n) * groups;
   float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  const bool exact8 = (a.rows == 8u);
   for (uint g = c; g < groups; g += 8u) {
     const uint4 q = *(const device uint4*)(wp + 16u * g);
     const float sc = float(ws[g]);
     float4 w[8];
     const uint words[4] = {q.x, q.y, q.z, q.w};
+    #pragma clang loop unroll(full)
     for (uint i = 0u; i < 4u; ++i) {
       const uint wd = words[i];
       w[2u * i] = float4(float(wd & 15u), float((wd >> 4) & 15u), float((wd >> 8) & 15u), float((wd >> 12) & 15u)) - 8.0f;
       w[2u * i + 1u] = float4(float((wd >> 16) & 15u), float((wd >> 20) & 15u), float((wd >> 24) & 15u), float((wd >> 28) & 15u)) - 8.0f;
     }
-    for (uint r = 0u; r < a.rows; ++r) {
-      const device bfloat* x = X + ulong(r) * a.k + 32u * g;
-      float p = dot(float4(*(const device bfloat4*)(x + 0u)), w[0])
-              + dot(float4(*(const device bfloat4*)(x + 4u)), w[1])
-              + dot(float4(*(const device bfloat4*)(x + 8u)), w[2])
-              + dot(float4(*(const device bfloat4*)(x + 12u)), w[3])
-              + dot(float4(*(const device bfloat4*)(x + 16u)), w[4])
-              + dot(float4(*(const device bfloat4*)(x + 20u)), w[5])
-              + dot(float4(*(const device bfloat4*)(x + 24u)), w[6])
-              + dot(float4(*(const device bfloat4*)(x + 28u)), w[7]);
-      acc[r] = fma(p, sc, acc[r]);
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 8u; ++r) {
+      if (exact8 || r < a.rows) {
+        const device bfloat* x = X + ulong(r) * a.k + 32u * g;
+        float p = dot(float4(*(const device bfloat4*)(x + 0u)), w[0])
+                + dot(float4(*(const device bfloat4*)(x + 4u)), w[1])
+                + dot(float4(*(const device bfloat4*)(x + 8u)), w[2])
+                + dot(float4(*(const device bfloat4*)(x + 12u)), w[3])
+                + dot(float4(*(const device bfloat4*)(x + 16u)), w[4])
+                + dot(float4(*(const device bfloat4*)(x + 20u)), w[5])
+                + dot(float4(*(const device bfloat4*)(x + 24u)), w[6])
+                + dot(float4(*(const device bfloat4*)(x + 28u)), w[7]);
+        acc[r] = fma(p, sc, acc[r]);
+      }
     }
   }
-  for (uint r = 0u; r < a.rows; ++r) {
-    const float s = ds_xtree8(acc[r]);
-    if (c == 0u) Y[ulong(r) * a.n + n] = OUT_T(s);
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < 8u; ++r) {
+    if (exact8 || r < a.rows) {
+      const float s = ds_xtree8(acc[r]);
+      if (c == 0u) Y[ulong(r) * a.n + n] = OUT_T(s);
+    }
   }
 }
 
@@ -346,27 +354,34 @@ inline void ds_q8_mv_r8_impl(const device bfloat* X, const device char* Wp, cons
   const device char* wp = Wp + ulong(n) * a.k;
   const device half* ws = Ws + ulong(n) * groups;
   float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  const bool exact8 = (a.rows == 8u);
   for (uint g = c; g < groups; g += 8u) {
     const float sc = float(ws[g]);
     const device char4* w4 = (const device char4*)(wp + 32u * g);
     const float4 w0 = float4(w4[0]), w1 = float4(w4[1]), w2 = float4(w4[2]), w3 = float4(w4[3]);
     const float4 w4v = float4(w4[4]), w5 = float4(w4[5]), w6 = float4(w4[6]), w7 = float4(w4[7]);
-    for (uint r = 0u; r < a.rows; ++r) {
-      const device bfloat* x = X + ulong(r) * a.k + 32u * g;
-      float p = dot(float4(*(const device bfloat4*)(x + 0u)), w0)
-              + dot(float4(*(const device bfloat4*)(x + 4u)), w1)
-              + dot(float4(*(const device bfloat4*)(x + 8u)), w2)
-              + dot(float4(*(const device bfloat4*)(x + 12u)), w3)
-              + dot(float4(*(const device bfloat4*)(x + 16u)), w4v)
-              + dot(float4(*(const device bfloat4*)(x + 20u)), w5)
-              + dot(float4(*(const device bfloat4*)(x + 24u)), w6)
-              + dot(float4(*(const device bfloat4*)(x + 28u)), w7);
-      acc[r] = fma(p, sc, acc[r]);
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 8u; ++r) {
+      if (exact8 || r < a.rows) {
+        const device bfloat* x = X + ulong(r) * a.k + 32u * g;
+        float p = dot(float4(*(const device bfloat4*)(x + 0u)), w0)
+                + dot(float4(*(const device bfloat4*)(x + 4u)), w1)
+                + dot(float4(*(const device bfloat4*)(x + 8u)), w2)
+                + dot(float4(*(const device bfloat4*)(x + 12u)), w3)
+                + dot(float4(*(const device bfloat4*)(x + 16u)), w4v)
+                + dot(float4(*(const device bfloat4*)(x + 20u)), w5)
+                + dot(float4(*(const device bfloat4*)(x + 24u)), w6)
+                + dot(float4(*(const device bfloat4*)(x + 28u)), w7);
+        acc[r] = fma(p, sc, acc[r]);
+      }
     }
   }
-  for (uint r = 0u; r < a.rows; ++r) {
-    const float s = ds_xtree8(acc[r]);
-    if (c == 0u) Y[ulong(r) * a.n + n] = OUT_T(s);
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < 8u; ++r) {
+    if (exact8 || r < a.rows) {
+      const float s = ds_xtree8(acc[r]);
+      if (c == 0u) Y[ulong(r) * a.n + n] = OUT_T(s);
+    }
   }
 }
 

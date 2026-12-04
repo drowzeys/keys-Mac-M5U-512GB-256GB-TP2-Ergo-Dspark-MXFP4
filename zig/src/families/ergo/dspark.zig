@@ -223,7 +223,7 @@ pub const Drafter = struct {
     pipes: [pipe_names.len]mtl.Pipeline,
     inv_freq: [64]f64,
     // Weights
-    fc: mtl.Buffer,
+    fc: QMat,
     hidden_norm: mtl.Buffer,
     norm: mtl.Buffer,
     w1: mtl.Buffer,
@@ -328,7 +328,6 @@ pub const Drafter = struct {
         const ffn_l: u32 = if (tp_on) c.ffn / 2 else c.ffn;
         const r_rank: usize = if (tp_on) target.tp.rank else 0;
 
-        const fc = try loadT(dev, fd, data_start, entries, "fc.weight", &wbytes);
         const hidden_norm = try loadT(dev, fd, data_start, entries, "hidden_norm.weight", &wbytes);
         const norm = try loadT(dev, fd, data_start, entries, "norm.weight", &wbytes);
         const need_mw = (!tp_on or target.tp.rank == 0);
@@ -392,6 +391,8 @@ pub const Drafter = struct {
         }.f;
 
         const h: usize = c.hidden;
+        const fc_bits: u8 = if (q_bits != 16 and platform.c.getenv("ERGO_DS_BF16_FC") == null) 8 else 16;
+        const fc = try loadQRows(gpa, dev, fd, data_start, entries, "fc.weight", 0, h, 5 * h, fc_bits, &wbytes);
         const qw_full: usize = @as(usize, c.heads) * c.head_dim;
         const qw: usize = @as(usize, heads_l) * c.head_dim;
         const kvw: usize = @as(usize, kv_l) * c.head_dim;
@@ -540,7 +541,8 @@ pub const Drafter = struct {
 
     pub fn deinit(d: *Drafter) void {
         for (d.pipes) |p| p.deinit();
-        inline for (.{ d.fc, d.hidden_norm, d.norm, d.w1, d.w2, d.cw, d.cb }) |b| b.deinit();
+        d.fc.deinit();
+        inline for (.{ d.hidden_norm, d.norm, d.w1, d.w2, d.cw, d.cb }) |b| b.deinit();
         for (d.layers) |l| {
             inline for (.{ l.in_norm, l.post_norm, l.q_norm, l.k_norm, l.k, l.v }) |b| b.deinit();
             inline for (.{ l.q, l.o, l.gate, l.up, l.down }) |qm| qm.deinit();
@@ -556,7 +558,8 @@ pub const Drafter = struct {
     }
 
     pub fn appendBuffers(d: *const Drafter, gpa: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer)) !void {
-        inline for (.{ d.fc, d.hidden_norm, d.norm, d.w1, d.w2, d.cw, d.cb }) |b| try list.append(gpa, b);
+        try d.fc.append(gpa, list);
+        inline for (.{ d.hidden_norm, d.norm, d.w1, d.w2, d.cw, d.cb }) |b| try list.append(gpa, b);
         for (d.layers) |l| {
             inline for (.{ l.in_norm, l.post_norm, l.q_norm, l.k_norm, l.k, l.v }) |b| try list.append(gpa, b);
             inline for (.{ l.q, l.o, l.gate, l.up, l.down }) |qm| try qm.append(gpa, list);
@@ -621,8 +624,38 @@ pub const Drafter = struct {
             d.fillCosSin(start + off, m);
             const cb = d.target.queue.commandBuffer();
             const e = cb.compute(.serial);
-            // 1. fc: [m, 5*H] -> [m, H]
-            fwd.dispatchBf16Proj(d.target, e, taps, (tap_row_off + off) * row_bytes, d.fc, d.fcx, 0, m, h, 5 * h, .bf16);
+            // 1. fc: [m, 5*H] -> [m, H] (Q8 cuts fc DRAM traffic in half: 671 MB -> 356 MB!)
+            if (d.fc.bits == 8) {
+                const fca = DsQArgs{ .rows = @intCast(m), .n = @intCast(h), .k = @intCast(5 * h) };
+                if (m > 16 and d.target.new_mm) {
+                    e.setPipeline(d.target.q8_nax_bf16);
+                    e.setBuffer(taps, (tap_row_off + off) * row_bytes, 0);
+                    e.setBuffer(d.fc.w, 0, 1);
+                    e.setBuffer(d.fc.s.?, 0, 2);
+                    e.setBuffer(d.fcx, 0, 3);
+                    e.setValue(fca, 4);
+                    e.dispatchGroups(mtl.Size.of((h + 63) / 64, (m + 63) / 64, 1), mtl.Size.of(128, 1, 1));
+                } else if (m > 16) {
+                    e.setPipeline(d.target.pipe(.q8_mma_bf16));
+                    e.setBuffer(taps, (tap_row_off + off) * row_bytes, 0);
+                    e.setBuffer(d.fc.w, 0, 1);
+                    e.setBuffer(d.fc.s.?, 0, 2);
+                    e.setBuffer(d.fcx, 0, 3);
+                    e.setValue(fca, 4);
+                    e.dispatchGroups(mtl.Size.of((h + 63) / 64, (m + 31) / 32, 1), mtl.Size.of(128, 1, 1));
+                } else {
+                    const pk: mdl.Kernel = if (m == 1) .q8_mv_bf16 else if (m == 2) .q8_mv_bf16_r2 else if (m == 3) .q8_mv_bf16_r3 else if (m == 4) .q8_mv_bf16_r4 else if (m <= 9) .q8_mv_bf16_r9 else .q8_mv_bf16;
+                    e.setPipeline(d.target.pipe(pk));
+                    e.setBuffer(taps, (tap_row_off + off) * row_bytes, 0);
+                    e.setBuffer(d.fc.w, 0, 1);
+                    e.setBuffer(d.fc.s.?, 0, 2);
+                    e.setBuffer(d.fcx, 0, 3);
+                    e.setValue(fca, 4);
+                    e.dispatchGroups(mtl.Size.of((h + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+                }
+            } else {
+                fwd.dispatchBf16Proj(d.target, e, taps, (tap_row_off + off) * row_bytes, d.fc.w, d.fcx, 0, m, h, 5 * h, .bf16);
+            }
             e.barrier();
             // 2. hidden_norm
             e.setPipeline(d.dp(.norm16));
@@ -877,7 +910,7 @@ pub const Drafter = struct {
         // 3. Final norm + Target LM Head + Top-32
         if (d.tp_on) {
             const lv: u32 = d.target.weights.head_v1 - d.target.weights.head_v0;
-            e.setPipeline(d.target.pipe(.q8_mv_f32));
+            e.setPipeline(d.target.pipe(if (B == 8) .q8_mv_f32_r8 else .q8_mv_f32_r9));
             e.setBuffer(d.x, 0, 0);
             e.setBuffer(d.target.weights.head_q8_w.?, 0, 1);
             e.setBuffer(d.target.weights.head_q8_s.?, 0, 2);

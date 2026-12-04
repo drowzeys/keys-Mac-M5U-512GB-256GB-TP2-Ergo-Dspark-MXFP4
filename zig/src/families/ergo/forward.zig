@@ -93,7 +93,8 @@ pub fn dispatchBf16Proj(m: *const Model, e: mtl.ComputeEncoder, x: mtl.Buffer, x
 fn dispatchProjMaybeQ8(m: *const Model, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, w: mtl.Buffer, s_off: usize, y: mtl.Buffer, y_off: usize, rows: usize, n: usize, k: usize, mode: enum { bf16, relu2, f32 }) void {
     if (s_off > 0) {
         const qa = extern struct { rows: u32, n: u32, k: u32, pad: u32 }{ .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k), .pad = 0 };
-        if (rows > 16 and m.new_mm and platform.c.getenv("ERGO_NO_Q8_NAX") == null) {
+        const q8_nax_min: usize = if (platform.c.getenv("ERGO_Q8_NAX_MIN")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 17) else 17;
+        if (rows >= q8_nax_min and m.new_mm and platform.c.getenv("ERGO_NO_Q8_NAX") == null) {
             const p = switch (mode) { .bf16 => m.q8_nax_bf16, .relu2 => m.q8_nax_relu2, .f32 => m.q8_nax_f32 };
             e.setPipeline(p);
             e.setBuffer(x, x_off, 0);
@@ -112,7 +113,14 @@ fn dispatchProjMaybeQ8(m: *const Model, e: mtl.ComputeEncoder, x: mtl.Buffer, x_
             e.setValue(qa, 4);
             e.dispatchGroups(mtl.Size.of((n + 63) / 64, (rows + 31) / 32, 1), mtl.Size.of(128, 1, 1));
         } else {
-            const pk: K = switch (mode) { .bf16 => .q8_mv_bf16, .relu2 => .q8_mv_relu2, .f32 => .q8_mv_f32 };
+            const use_old_q8 = platform.c.getenv("ERGO_OLD_Q8_MV") != null;
+            const pk: K = if (use_old_q8 or rows == 1)
+                switch (mode) { .bf16 => .q8_mv_bf16, .relu2 => .q8_mv_relu2, .f32 => .q8_mv_f32 }
+            else switch (mode) {
+                .bf16 => if (rows == 2) .q8_mv_bf16_r2 else if (rows == 3) .q8_mv_bf16_r3 else if (rows == 4) .q8_mv_bf16_r4 else if (rows <= 9) .q8_mv_bf16_r9 else .q8_mv_bf16,
+                .relu2 => if (rows == 2) .q8_mv_relu2_r2 else if (rows == 3) .q8_mv_relu2_r3 else if (rows == 4) .q8_mv_relu2_r4 else if (rows <= 9) .q8_mv_relu2_r9 else .q8_mv_relu2,
+                .f32 => if (rows == 2) .q8_mv_f32_r2 else if (rows == 3) .q8_mv_f32_r3 else if (rows == 4) .q8_mv_f32_r4 else if (rows <= 9) .q8_mv_f32_r9 else .q8_mv_f32,
+            };
             e.setPipeline(m.pipe(pk));
             e.setBuffer(x, x_off, 0);
             e.setBuffer(w, 0, 1);
@@ -616,6 +624,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                 prof.mark(m, &cb, &e, 4);
                 // Routed experts: TFQ5 (Ergo-TFQ-Balanced .tffp5) OR MXFP4 (Amazon-FMR/Ergo)
                 const max_slots = @min(@as(usize, tp.localExperts()), total_pairs);
+                var fused_exp_rms = false;
                 if (moe.tfq5) |tq| {
                     const lut = m.weights.tfq5_lut.?;
                     const up_args = XpArgs{ .K = c.hidden, .N = c.moe_inter, .topk = c.topk, .first = tp.e0 };
@@ -630,7 +639,7 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                         const ksn: u32 = if (platform.c.getenv("ERGO_TFQ5_KSPLIT_N")) |v| @min(@as(u32, 16), @max(@as(u32, 1), std.fmt.parseInt(u32, std.mem.span(v), 10) catch 4)) else 4;
                         const ksplit: u32 = if (n == 1) ks1 else ksn;
                         const use_h32 = platform.c.getenv("ERGO_TFQ5_F128") == null;
-                        const sk_pipe = if (use_h32) m.tfq5_splitk_r6_h32 else m.tfq5_splitk_r6;
+                        const sk_pipe = if (!use_h32) m.tfq5_splitk_r6 else if (n == 1) m.tfq5_splitk_r6_h32_b1 else m.tfq5_splitk_r6_h32;
                         const sa_up = TfqSplitArgs{ .K = c.hidden, .N = c.moe_inter, .topk = c.topk, .first = tp.e0, .ksplit = ksplit, .total_pairs = @intCast(total_pairs) };
                         const sa_dn = TfqSplitArgs{ .K = c.moe_inter, .N = c.hidden, .topk = c.topk, .first = tp.e0, .ksplit = ksplit, .total_pairs = @intCast(total_pairs) };
 
@@ -698,18 +707,37 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                         }
                         e.barrier();
 
-                        e.setPipeline(m.tfq5_reduce_y_down);
-                        e.setBuffer(s.tfq_part, 0, 0);
-                        e.setBuffer(tq.su_sv, 0, 1);
-                        e.setBuffer(tq.down_descs, 0, 2);
-                        e.setBuffer(s.slots, 0, 3);
-                        e.setBuffer(s.nslots, 0, 4);
-                        e.setBuffer(s.pairs, 0, 5);
-                        e.setBuffer(s.tids, 0, 6);
-                        e.setBuffer(s.xp_out, 0, 7);
-                        e.setValue(sa_dn, 8);
-                        e.dispatchGroups(mtl.Size.of(c.hidden / 128, total_pairs, 1), mtl.Size.of(32, 1, 1));
-                        e.barrier();
+                        if (c.hidden == 8192 and platform.c.getenv("ERGO_NO_FUSE_RMS") == null) {
+                            const TfqReduceRmsArgs = extern struct { K: u32, N: u32, topk: u32, first: u32, ksplit: u32, total_pairs: u32, eps: f32, pad0: u32 = 0 };
+                            const rma = TfqReduceRmsArgs{ .K = c.moe_inter, .N = c.hidden, .topk = c.topk, .first = tp.e0, .ksplit = ksplit, .total_pairs = @intCast(total_pairs), .eps = c.eps };
+                            e.setPipeline(m.tfq5_reduce_y_down_rms);
+                            e.setBuffer(s.tfq_part, 0, 0);
+                            e.setBuffer(tq.su_sv, 0, 1);
+                            e.setBuffer(tq.down_descs, 0, 2);
+                            e.setBuffer(s.slots, 0, 3);
+                            e.setBuffer(s.nslots, 0, 4);
+                            e.setBuffer(s.pairs, 0, 5);
+                            e.setBuffer(s.tids, 0, 6);
+                            e.setBuffer(moe.exp_norm, 0, 7);
+                            e.setBuffer(s.xp_out, 0, 8);
+                            e.setValue(rma, 9);
+                            e.dispatchGroups(mtl.Size.of(total_pairs, 1, 1), mtl.Size.of(512, 1, 1));
+                            e.barrier();
+                            fused_exp_rms = true;
+                        } else {
+                            e.setPipeline(m.tfq5_reduce_y_down);
+                            e.setBuffer(s.tfq_part, 0, 0);
+                            e.setBuffer(tq.su_sv, 0, 1);
+                            e.setBuffer(tq.down_descs, 0, 2);
+                            e.setBuffer(s.slots, 0, 3);
+                            e.setBuffer(s.nslots, 0, 4);
+                            e.setBuffer(s.pairs, 0, 5);
+                            e.setBuffer(s.tids, 0, 6);
+                            e.setBuffer(s.xp_out, 0, 7);
+                            e.setValue(sa_dn, 8);
+                            e.dispatchGroups(mtl.Size.of(c.hidden / 128, total_pairs, 1), mtl.Size.of(32, 1, 1));
+                            e.barrier();
+                        }
                     } else {
                         const y_grid = if (use_tfq_gemm) ((total_pairs + 63) / 64 + max_slots) else max_slots;
                         const up_pipe = if (use_tfq_gemm) (if (use_r6) m.tfq5_up_gemm_r6 else m.tfq5_up_gemm) else (if (use_r6) m.tfq5_up_slot_r6 else m.tfq5_up_slot);
@@ -876,17 +904,19 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
                 }
 
                 prof.mark(m, &cb, &e, 5);
-                // Per-expert output RMSNorm
-                e.setPipeline(m.pipe(.expert_rms));
-                e.setBuffer(s.xp_out, 0, 0);
-                e.setBuffer(s.slots, 0, 1);
-                e.setBuffer(s.nslots, 0, 2);
-                e.setBuffer(s.pairs, 0, 3);
-                e.setBuffer(s.tids, 0, 4);
-                e.setBuffer(moe.exp_norm, 0, 5);
-                e.setValue(ExpNormArgs{ .width = c.hidden, .topk = c.topk, .first = tp.e0, .has_shared = if (moe.shared != null) 1 else 0, .eps = c.eps }, 6);
-                e.dispatchGroups(mtl.Size.of(total_pairs, 1, 1), mtl.Size.of(1024, 1, 1));
-                e.barrier();
+                // Per-expert output RMSNorm (skipped when fused into ergo_tfq5_reduce_y_down_rms!)
+                if (!fused_exp_rms) {
+                    e.setPipeline(m.pipe(.expert_rms));
+                    e.setBuffer(s.xp_out, 0, 0);
+                    e.setBuffer(s.slots, 0, 1);
+                    e.setBuffer(s.nslots, 0, 2);
+                    e.setBuffer(s.pairs, 0, 3);
+                    e.setBuffer(s.tids, 0, 4);
+                    e.setBuffer(moe.exp_norm, 0, 5);
+                    e.setValue(ExpNormArgs{ .width = c.hidden, .topk = c.topk, .first = tp.e0, .has_shared = if (moe.shared != null) 1 else 0, .eps = c.eps }, 6);
+                    e.dispatchGroups(mtl.Size.of(total_pairs, 1, 1), mtl.Size.of(1024, 1, 1));
+                    e.barrier();
+                }
 
                 prof.mark(m, &cb, &e, 6);
                 // Shared expert (sharded 50/50 across both Macs when tp.shared_tp == true, else owned by 1 rank)
@@ -1074,7 +1104,21 @@ pub fn run(m: *const Model, s: *st.Scratch, cache: *st.Cache, ids: []const u32, 
             const lrows = if (out.all_logits and n <= s.logits_rows) n else 1;
             const x_off = if (lrows == 1) (n - 1) * h * 2 else 0;
             const lv: u32 = m.weights.head_v1 - m.weights.head_v0;
-            e.setPipeline(m.pipe(.q8_mv_f32));
+            const hpk: K = if (platform.c.getenv("ERGO_OLD_Q8_MV") != null)
+                .q8_mv_f32
+            else if (lrows == 1)
+                .q8_mv_f32_r1
+            else if (lrows == 2)
+                .q8_mv_f32_r2
+            else if (lrows == 3)
+                .q8_mv_f32_r3
+            else if (lrows == 4)
+                .q8_mv_f32_r4
+            else if (lrows <= 9)
+                .q8_mv_f32_r9
+            else
+                .q8_mv_f32;
+            e.setPipeline(m.pipe(hpk));
             e.setBuffer(s.x, x_off, 0);
             e.setBuffer(hqw, 0, 1);
             e.setBuffer(m.weights.head_q8_s.?, 0, 2);

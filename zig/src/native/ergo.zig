@@ -135,12 +135,11 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
             return null;
         };
         h.be.drafter = h.drafter;
-        const def_floor: f64 = if (model.config.is_tfq5) 0.62 else 0.5;
+        const def_floor: f64 = if (model.config.is_tfq5) 0.52 else 0.5;
         h.be.floor = def_floor;
-        h.be.auto_bayes = model.config.is_tfq5;
+        h.be.auto_bayes = false;
         if (std.c.getenv("ERGO_DSPARK_FLOOR")) |fv| {
             const text = std.mem.span(fv);
-            h.be.auto_bayes = false;
             h.be.floor = if (std.mem.eql(u8, text, "off")) null else std.fmt.parseFloat(f64, text) catch def_floor;
         }
     };

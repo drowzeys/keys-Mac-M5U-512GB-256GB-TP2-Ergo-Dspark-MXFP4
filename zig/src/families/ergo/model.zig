@@ -72,6 +72,22 @@ pub const Kernel = enum(usize) {
     q8_mv_f32,
     q8_mv_bf16,
     q8_mv_relu2,
+    q8_mv_bf16_r1,
+    q8_mv_bf16_r2,
+    q8_mv_bf16_r3,
+    q8_mv_bf16_r4,
+    q8_mv_bf16_r9,
+    q8_mv_relu2_r1,
+    q8_mv_relu2_r2,
+    q8_mv_relu2_r3,
+    q8_mv_relu2_r4,
+    q8_mv_relu2_r9,
+    q8_mv_f32_r1,
+    q8_mv_f32_r2,
+    q8_mv_f32_r3,
+    q8_mv_f32_r4,
+    q8_mv_f32_r8,
+    q8_mv_f32_r9,
     q8_mma_bf16,
     q8_mma_relu2,
     q8_mma_f32,
@@ -145,6 +161,22 @@ const kernel_names = [_][:0]const u8{
     "ergo_q8_mv_f32",
     "ergo_q8_mv_bf16",
     "ergo_q8_mv_relu2",
+    "ergo_q8_mv_bf16_r1",
+    "ergo_q8_mv_bf16_r2",
+    "ergo_q8_mv_bf16_r3",
+    "ergo_q8_mv_bf16_r4",
+    "ergo_q8_mv_bf16_r9",
+    "ergo_q8_mv_relu2_r1",
+    "ergo_q8_mv_relu2_r2",
+    "ergo_q8_mv_relu2_r3",
+    "ergo_q8_mv_relu2_r4",
+    "ergo_q8_mv_relu2_r9",
+    "ergo_q8_mv_f32_r1",
+    "ergo_q8_mv_f32_r2",
+    "ergo_q8_mv_f32_r3",
+    "ergo_q8_mv_f32_r4",
+    "ergo_q8_mv_f32_r8",
+    "ergo_q8_mv_f32_r9",
     "ergo_q8_mma_bf16",
     "ergo_q8_mma_relu2",
     "ergo_q8_mma_f32",
@@ -187,9 +219,11 @@ pub const Model = struct {
     tfq5_fwht_x_down: mtl.Pipeline,
     tfq5_splitk_r6: mtl.Pipeline,
     tfq5_splitk_r6_h32: mtl.Pipeline,
+    tfq5_splitk_r6_h32_b1: mtl.Pipeline,
     tfq5_up_to_down_xrot: mtl.Pipeline,
     tfq5_reduce_y_up: mtl.Pipeline,
     tfq5_reduce_y_down: mtl.Pipeline,
+    tfq5_reduce_y_down_rms: mtl.Pipeline,
     warmed: bool = false,
     gemm: mtl.Pipeline,
     relu2: mtl.Pipeline,
@@ -258,9 +292,11 @@ pub const Model = struct {
         const tfq5_fwht_x_down = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_fwht_x_down", false);
         const tfq5_splitk_r6 = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_splitk_r6", false);
         const tfq5_splitk_r6_h32 = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_splitk_r6_h32", false);
+        const tfq5_splitk_r6_h32_b1 = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_splitk_r6_h32_b1", false);
         const tfq5_up_to_down_xrot = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_up_to_down_xrot", false);
         const tfq5_reduce_y_up = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_reduce_y_up", false);
         const tfq5_reduce_y_down = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_reduce_y_down", false);
+        const tfq5_reduce_y_down_rms = try mtl.Pipeline.init(device, tfq_lib, "ergo_tfq5_reduce_y_down_rms", false);
         const gm_src = try frags.source(device, gpa, ks.ergo_gemm);
         defer gpa.free(gm_src);
         const gm_lib = try mtl.Library.fromSource(device, gm_src, mtl.CompileOptions.mlx());
@@ -319,9 +355,11 @@ pub const Model = struct {
             .tfq5_fwht_x_down = tfq5_fwht_x_down,
             .tfq5_splitk_r6 = tfq5_splitk_r6,
             .tfq5_splitk_r6_h32 = tfq5_splitk_r6_h32,
+            .tfq5_splitk_r6_h32_b1 = tfq5_splitk_r6_h32_b1,
             .tfq5_up_to_down_xrot = tfq5_up_to_down_xrot,
             .tfq5_reduce_y_up = tfq5_reduce_y_up,
             .tfq5_reduce_y_down = tfq5_reduce_y_down,
+            .tfq5_reduce_y_down_rms = tfq5_reduce_y_down_rms,
             .gemm = gemm,
             .relu2 = relu2,
             .q8_nax_bf16 = q8_nax_bf16,

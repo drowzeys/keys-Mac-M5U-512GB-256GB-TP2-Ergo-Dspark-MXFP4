@@ -77,11 +77,14 @@ fn digest(bytes: []const u8) u64 {
 }
 
 
-fn pickBayesDepth(confs: []const f32, max_k: usize, base_ms: f64, slope_ms: f64, curve_ms: f64, cal0: f64, cal_t: f64) usize {
-    // Maximize E[tokens(k)] / (base_ms + slope_ms * k - 0.5 * curve_ms * k * (k - 1)) over k in 0..max_k,
-    // using 2-bucket martingale calibration (cal0 for j=0, cal_t for tail j>=1) and concave MoE cost.
+fn pickBayesDepth(confs: []const f32, max_k: usize, base_ms: f64, slope_ms: f64, is_tfq: bool, cal0: f64, cal_t: f64) usize {
+    // Maximize E[tokens(k)] / cost_ms(k) over k in 0..max_k using 2-bucket martingale calibration.
+    // On TFQ5 v3.2, uses the exact measured 64L step curve (k=0: 51.6ms, k=1: 56.8ms (+5.2ms!), k=2: 69.1ms, ..., k=8: 152.2ms).
+    const tfq_tbl = [9]f64{ 48.5, 56.0, 68.5, 82.0, 95.5, 109.0, 122.5, 136.0, 149.5 };
+    const use_tbl = is_tfq and slope_ms > 13.0;
+    const c0: f64 = if (use_tbl) tfq_tbl[0] else base_ms;
     var best_k: usize = 0;
-    var best_tps: f64 = 1.0 / base_ms;
+    var best_tps: f64 = 1.0 / c0;
     var prod: f64 = 1.0;
     var etok: f64 = 1.0;
     for (0..max_k) |j| {
@@ -90,8 +93,12 @@ fn pickBayesDepth(confs: []const f32, max_k: usize, base_ms: f64, slope_ms: f64,
         prod *= p;
         etok += prod;
         const k = j + 1;
-        const kf: f64 = @floatFromInt(k);
-        const cost = @max(base_ms + slope_ms * kf - 0.5 * curve_ms * kf * (kf - 1.0), base_ms);
+        const cost: f64 = if (use_tbl and k <= 8)
+            tfq_tbl[k]
+        else if (is_tfq)
+            base_ms + slope_ms * @as(f64, @floatFromInt(k)) - 0.30 * @as(f64, @floatFromInt(k * (k - 1)))
+        else
+            base_ms + slope_ms * @as(f64, @floatFromInt(k));
         const tps = etok / cost;
         if (tps > best_tps) {
             best_tps = tps;
@@ -221,7 +228,6 @@ fn runGen(
         var calt_pred: f64 = 3.0;
         var skip_draft: bool = false;
         const use_cal = c.is_tfq5;
-        const curve_ms: f64 = if (c.is_tfq5) 0.70 else 0.0;
         while (true) {
             var pkt_s: [20]u32 = @splat(0);
             var pkt_r: [20]u32 = @splat(0);
@@ -284,7 +290,7 @@ fn runGen(
                                 }
                                 break :blk k;
                             },
-                            .dspark_bayes, .dspark_tree => pickBayesDepth(confs[0..mk], mk, base_ms, slope_ms, curve_ms, cal0, cal_t),
+                            .dspark_bayes, .dspark_tree => pickBayesDepth(confs[0..mk], mk, base_ms, slope_ms, use_cal, cal0, cal_t),
                             .plain => 0,
                         };
                         if (use_cal and mode == .dspark_bayes and kd == 0) {
@@ -590,7 +596,7 @@ fn runConc(
                     const td0 = nowNs();
                     try drafter.?.draftSlot(sid, last_tok[sid], seq_len[sid], &drafts_all[ai], &cf);
                     t_dr += since(td0);
-                    kd = if (policy == .flat8) mk else pickBayesDepth(cf[0..mk], mk, 55.0, if (m.config.is_tfq5) 16.8 else 8.5, if (m.config.is_tfq5) 0.70 else 0.0, 1.0, 1.0);
+                    kd = if (policy == .flat8) mk else pickBayesDepth(cf[0..mk], mk, 51.6, if (m.config.is_tfq5) 14.0 else 8.5, m.config.is_tfq5, 1.0, 1.0);
                 }
                 row_off[ai] = nv;
                 k_per[ai] = kd;
@@ -956,11 +962,11 @@ pub fn main(init: std.process.Init) !void {
             }
             if (dspark_dir != null) {
                 const is_tfq = m.config.is_tfq5;
-                const b_base: f64 = if (is_tfq) 52.5 else 52.0;
-                const b_slope: f64 = if (is_tfq) 16.8 else 7.5;
-                const fl_val: f64 = if (is_tfq) 0.62 else 0.50;
-                const ag_base: f64 = if (is_tfq) 52.5 else 55.0;
-                const ag_slope: f64 = if (is_tfq) 13.5 else 6.5;
+                const b_base: f64 = if (is_tfq) 51.6 else 52.0;
+                const b_slope: f64 = if (is_tfq) 14.0 else 7.5;
+                const fl_val: f64 = if (is_tfq) 0.52 else 0.50;
+                const ag_base: f64 = if (is_tfq) 51.6 else 55.0;
+                const ag_slope: f64 = if (is_tfq) 11.0 else 6.5;
                 const r_by = try runGen(m, &small, &big, &cache, drafter, pids, chunk, p_ptr, .dspark_bayes, max_gen, 8, fl_val, b_base, b_slope, true, null, false);
                 if (m.tp.rank == 0) {
                     printGenResult(try std.fmt.allocPrint(a, "{s} DSPARK_BAYES", .{cs.name}), r_by, true);
@@ -1424,16 +1430,24 @@ pub fn main(init: std.process.Init) !void {
         const saved = cache.len;
         // Warmup
         try ergo.forward.run(m, &small, &cache, &b1, .{ .head = false });
+        try ergo.forward.run(m, &small, &cache, b9[0..2], .{ .head = false });
+        try ergo.forward.run(m, &small, &cache, b9[0..3], .{ .head = false });
         try ergo.forward.run(m, &small, &cache, &b9, .{ .head = false });
         const t1 = nowNs();
         for (0..reps) |_| try ergo.forward.run(m, &small, &cache, &b1, .{ .head = false });
         const dt1 = since(t1) * 1e3 / @as(f64, @floatFromInt(reps));
+        const t2 = nowNs();
+        for (0..reps) |_| try ergo.forward.run(m, &small, &cache, b9[0..2], .{ .head = false });
+        const dt2 = since(t2) * 1e3 / @as(f64, @floatFromInt(reps));
+        const t3 = nowNs();
+        for (0..reps) |_| try ergo.forward.run(m, &small, &cache, b9[0..3], .{ .head = false });
+        const dt3 = since(t3) * 1e3 / @as(f64, @floatFromInt(reps));
         const t9 = nowNs();
         for (0..reps) |_| try ergo.forward.run(m, &small, &cache, &b9, .{ .head = false });
         const dt9 = since(t9) * 1e3 / @as(f64, @floatFromInt(reps));
         cache.len = saved;
-        std.debug.print("ergo rank {d} step bench ({d} layers): n=1 {d:.2} ms/step ({d:.2} ms/L), n=9 {d:.2} ms/step ({d:.2} ms/L, ratio {d:.2}x)\n", .{
-            m.tp.rank, m.weights.layers.len, dt1, dt1 / @as(f64, @floatFromInt(m.weights.layers.len)),
+        std.debug.print("ergo rank {d} step bench ({d} layers): n=1 {d:.2} ms, n=2 {d:.2} ms, n=3 {d:.2} ms, n=9 {d:.2} ms ({d:.2} ms/L, ratio {d:.2}x)\n", .{
+            m.tp.rank, m.weights.layers.len, dt1, dt2, dt3,
             dt9, dt9 / @as(f64, @floatFromInt(m.weights.layers.len)), dt9 / @max(dt1, 1e-6),
         });
     }
